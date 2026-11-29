@@ -130,8 +130,13 @@ export class CasesService {
   ];
   private static readonly AT_OR_AFTER_FINAL = ['FINAL_REVIEW', 'DELIVERED'];
 
-  /** لا تَظهر في الفلتر: ملغاةٌ، أو مغلقةٌ بالتسليم. والعلامةُ تُحسَب لها مع ذلك. */
-  private static readonly PENDING_APPROVALS_EXCLUDED = ['CANCELLED', 'DELIVERED'];
+  /**
+   * لا يَخرج من الفلتر إلا الملغى. والمسلَّمةُ تَظهر فيه عمداً: حالةٌ سُلِّمت
+   * وينقصها اعتمادُ المدير الطبي أو رأيُ رئيس القسم هي عينُ ما يُبحَث عنه.
+   * (كان `DELIVERED` مُستثنى على أنه «الإغلاق»؛ وبيَّن الفريقُ أن مرادَهم
+   * `CLOSED` وهي ليست في تعداد الحالات أصلاً.)
+   */
+  private static readonly PENDING_APPROVALS_EXCLUDED = ['CANCELLED'];
 
   /**
    * حالةٌ ينقصها اعتماد. «فارغ» هنا = `null` أو نصٌّ فارغ تماماً، بلا اقتطاعِ
