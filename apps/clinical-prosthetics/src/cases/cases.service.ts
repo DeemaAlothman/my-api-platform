@@ -119,6 +119,100 @@ export class CasesService {
     'FOLLOW_UP', 'FINAL_REVIEW', 'DELIVERED',
   ];
 
+  // ── الاعتمادات المنتظِرة ───────────────────────────────────────────────────
+  //
+  // تُعدَّد المراحلُ صراحةً ولا يُقاس موضعُها بـSTATUS_ORDER: فهذه لا تَذكر
+  // APPROVED ولا GAIT_TRAINING، وهما في تعداد الحالات، فيُرجِع `indexOf` لهما -1
+  // فتُحسَبان قبل كلِّ شيء.
+  private static readonly AT_OR_AFTER_COMMITTEE = [
+    'COMMITTEE_REVIEW', 'APPROVED', 'FITTING', 'SOCKET_TRIAL',
+    'GAIT_TRAINING', 'FOLLOW_UP', 'FINAL_REVIEW', 'DELIVERED',
+  ];
+  private static readonly AT_OR_AFTER_FINAL = ['FINAL_REVIEW', 'DELIVERED'];
+
+  /** لا تَظهر في الفلتر: ملغاةٌ، أو مغلقةٌ بالتسليم. والعلامةُ تُحسَب لها مع ذلك. */
+  private static readonly PENDING_APPROVALS_EXCLUDED = ['CANCELLED', 'DELIVERED'];
+
+  /**
+   * حالةٌ ينقصها اعتماد. «فارغ» هنا = `null` أو نصٌّ فارغ تماماً، بلا اقتطاعِ
+   * فراغات — ليُطابِق ما يَقدر عليه فلترُ قاعدة البيانات أدناه حرفاً بحرف، فلا
+   * تَختلف العلامةُ المعروضة عن نتيجة الفلتر في حالةٍ واحدة.
+   */
+  private static pendingApprovalsOf(c: any): boolean {
+    const blank = (v: any) => v === null || v === undefined || v === '';
+    const status: string = c?.status;
+    const cr = c?.committeeReview;
+    const fe = c?.finalEvaluation;
+
+    // رأيُ الطبيب في اللجنة — يُطالَب به منذ بلوغِ مراجعةِ اللجنة
+    if (CasesService.AT_OR_AFTER_COMMITTEE.includes(status) && blank(cr?.doctorOpinion)) return true;
+
+    // شروطُ التقييم النهائي: إمّا وُجد تقييمٌ محفوظ، وإمّا بلغت الحالةُ المراجعةَ النهائية
+    const finalDue = !!fe || CasesService.AT_OR_AFTER_FINAL.includes(status);
+    if (!finalDue) return false;
+    if (!fe) return true;
+    if (blank(fe.departmentHeadOpinion)) return true;
+    // لا اختيارَ بين الجاهزية والمتابعة: كلاهما Boolean بقيمةٍ افتراضية false
+    if (!fe.readyForDelivery && !fe.needsFollowUp) return true;
+    if (blank(fe.medicalDirectorNotes)) return true;
+    if (fe.needsFollowUp && blank(fe.followUpPlan)) return true;
+    return false;
+  }
+
+  /** عينُ الشرط أعلاه بصيغةِ Prisma، ليتمّ الفلترُ والترقيمُ في استعلامٍ واحد. */
+  private static pendingApprovalsWhere(): any {
+    return {
+      status: { notIn: CasesService.PENDING_APPROVALS_EXCLUDED },
+      OR: [
+        {
+          AND: [
+            { status: { in: CasesService.AT_OR_AFTER_COMMITTEE } },
+            {
+              OR: [
+                { committeeReview: { is: null } },
+                { committeeReview: { doctorOpinion: null } },
+                { committeeReview: { doctorOpinion: '' } },
+              ],
+            },
+          ],
+        },
+        {
+          AND: [
+            {
+              OR: [
+                { finalEvaluation: { isNot: null } },
+                { status: { in: CasesService.AT_OR_AFTER_FINAL } },
+              ],
+            },
+            {
+              OR: [
+                { finalEvaluation: { is: null } },
+                { finalEvaluation: { departmentHeadOpinion: null } },
+                { finalEvaluation: { departmentHeadOpinion: '' } },
+                { finalEvaluation: { readyForDelivery: false, needsFollowUp: false } },
+                { finalEvaluation: { medicalDirectorNotes: null } },
+                { finalEvaluation: { medicalDirectorNotes: '' } },
+                { finalEvaluation: { needsFollowUp: true, followUpPlan: null } },
+                { finalEvaluation: { needsFollowUp: true, followUpPlan: '' } },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  /** ما يَلزم `pendingApprovalsOf` من حقول — تُطلَب في كلِّ قائمةٍ تَعرض العلامة. */
+  private static readonly PENDING_APPROVALS_INCLUDE = {
+    committeeReview:  { select: { doctorOpinion: true } },
+    finalEvaluation:  {
+      select: {
+        departmentHeadOpinion: true, readyForDelivery: true,
+        needsFollowUp: true, followUpPlan: true, medicalDirectorNotes: true,
+      },
+    },
+  };
+
   // المعاينة العامة (علوي/سفلي) أو اللجنة → تمت المعاينة. ورقة القياس (نماذج مستوى البتر) → اخذ قياس.
   private async autoAdvanceStatus(caseId: string, targetStatus: string): Promise<void> {
     try {
@@ -375,7 +469,7 @@ export class CasesService {
   }
 
   async findAll(query: ListCasesQueryDto) {
-    const { page = 1, limit = 20, patientId, status, amputationType, prosthetistId, deliveredFrom, deliveredTo, hasMissingFields } = query;
+    const { page = 1, limit = 20, patientId, status, amputationType, prosthetistId, deliveredFrom, deliveredTo, hasMissingFields, pendingApprovals } = query as any;
     const skip = (page - 1) * limit;
     const where: any = { deletedAt: null };
     if (patientId) where.patientId = patientId;
@@ -384,6 +478,12 @@ export class CasesService {
     if (prosthetistId) where.prosthetistId = prosthetistId;
     // العلامة مخزَّنة، فالفلتر والترقيم يتمان باستعلام واحد بلا حساب في الذاكرة
     if (hasMissingFields !== undefined) where.hasMissingFields = hasMissingFields;
+    // الاعتماداتُ المنتظِرة محسوبةٌ لا مخزَّنة، فتدخل الشرطَ نفسَه ليبقى الترقيمُ
+    // صحيحاً: لو رُشِّحت بعد الجلب لجاءت صفحةٌ ناقصةٌ وعددٌ كلّيٌّ كاذب.
+    // وهي تُضاف بـAND مع ما سبق فلا تُلغي فلتراً آخر.
+    if (pendingApprovals === true) {
+      where.AND = [...(where.AND ?? []), CasesService.pendingApprovalsWhere()];
+    }
     if (deliveredFrom || deliveredTo) {
       const inspectionDate: any = {};
       if (deliveredFrom) inspectionDate.gte = new Date(deliveredFrom);
@@ -399,17 +499,20 @@ export class CasesService {
         include: {
           upperAssessment: { select: { id: true, side: true, examinedAt: true } },
           lowerAssessment: { select: { id: true, side: true, examinedAt: true } },
-          committeeReview: { select: { id: true, finalDecision: true } },
+          committeeReview: { select: { id: true, finalDecision: true, doctorOpinion: true } },
+          finalEvaluation: CasesService.PENDING_APPROVALS_INCLUDE.finalEvaluation,
           finalDelivery: { select: { inspectionDate: true } },
         },
       }),
       this.prisma.prostheticsCase.count({ where }),
     ]);
     const nameMap = await this.resolvePatientNames(items.map((i) => i.patientId));
-    const enriched = items.map(({ finalDelivery, ...i }) => ({
+    // التقييمُ النهائي يُجلَب للحساب ثم يُسقَط من الرد: المطلوبُ علامةٌ لا نموذجٌ كامل
+    const enriched = items.map(({ finalDelivery, finalEvaluation, ...i }) => ({
       ...i,
       patient: nameMap[i.patientId] ?? null,
       finalDeliveryDate: finalDelivery?.inspectionDate ? finalDelivery.inspectionDate.toISOString().slice(0, 10) : null,
+      pendingApprovals: CasesService.pendingApprovalsOf({ ...i, finalEvaluation }),
     }));
     return { items: enriched, total, page, limit };
   }
@@ -607,14 +710,17 @@ export class CasesService {
       },
       orderBy: { createdAt: 'desc' },
       include: {
-        committeeReview: { select: { finalDecision: true } },
+        committeeReview: { select: { finalDecision: true, doctorOpinion: true } },
+        finalEvaluation: CasesService.PENDING_APPROVALS_INCLUDE.finalEvaluation,
         delivery: { select: { deliveryDate: true } },
       },
     });
     const nameMap = await this.resolvePatientNames(items.map((i) => i.patientId));
-    return items.map((i) => ({
+    // قائمةُ المعالج لا تأخذ فلاتر، فتُرشَّح في الواجهة على هذه العلامة
+    return items.map(({ finalEvaluation, ...i }) => ({
       ...i,
       patient: i.patientId ? (nameMap[i.patientId] ?? null) : null,
+      pendingApprovals: CasesService.pendingApprovalsOf({ ...i, finalEvaluation }),
     }));
   }
 
@@ -2476,7 +2582,10 @@ export class CasesService {
 
   async createFinalEvaluation(caseId: string, dto: FinalEvaluationDto, userId?: string, userName?: string) {
     await this.findCaseOrThrow(caseId);
-    await this.autoAdvanceStatus(caseId, 'FINAL_REVIEW'); // جاهز للتسليم
+    // الحفظُ لا يُغيِّر المرحلة. كان يَنقلها إلى FINAL_REVIEW («جاهز للتسليم») بمجرَّد
+    // إرسال النموذج ولو فارغاً، فتُعلَن الحالةُ جاهزةً للتسليم قبل أن يُبدي أحدٌ رأيَه.
+    // الواجهةُ هي من يُقرِّر ذلك بعد تثبُّتها من اكتمال الحقول، وتُرسله على حدةٍ
+    // عبر `PUT /:id/status` — وهو قائمٌ ومحروسٌ بصلاحيته.
     const data: any = {
       createdBy: userId,
       createdByName: userName,

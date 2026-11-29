@@ -317,6 +317,12 @@ export class ListCasesQueryDto {
   @Transform(({ value }) => value === true || value === 'true')
   hasMissingFields?: boolean;
 
+  // true: الحالات التي ينقصها اعتماد فقط | غائب أو false: بلا هذا الفلتر.
+  // (لا معنى لـfalse هنا: «المعتمَدة بالكامل» ليست طلباً، فتُهمَل كغيابه)
+  @IsOptional() @IsBoolean()
+  @Transform(({ value }) => value === true || value === 'true')
+  pendingApprovals?: boolean;
+
   @IsOptional() @IsInt() @Min(1) @Type(() => Number)
   page?: number = 1;
 
