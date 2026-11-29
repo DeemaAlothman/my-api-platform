@@ -162,10 +162,14 @@ export class ReceptionsService {
     await this.findReceptionOrThrow(receptionId);
     const row = await this.prisma.orthoticsFinalDelivery.findUnique({ where: { receptionId } });
     if (!row) return null;
-    return this.withActorNames(
+    const withNames = await this.withActorNames(
       { ...row, exitDate: row.exitDate ? row.exitDate.toISOString().slice(0, 10) : null },
       ['createdBy', 'updatedBy', 'technicianId'],
-    );
+    ) as Record<string, any>;
+    // `technicianIdName` اسمٌ ركيك يَبقى إلى الأبد متى بُنِي عليه — يُسمّى كما يُقرَأ
+    withNames.technicianName = withNames.technicianIdName ?? null;
+    delete withNames.technicianIdName;
+    return withNames;
   }
 
   async upsertFinalDelivery(receptionId: string, dto: FinalDeliveryDto, userId?: string) {
