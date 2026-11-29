@@ -8,6 +8,7 @@ import { ProsthetistOpinionDto } from './dto/prosthetist-opinion.dto';
 import { AssignPractitionersDto } from './dto/assign-practitioners.dto';
 import { CreateMeasurementSheetDto } from './dto/create-measurement-sheet.dto';
 import { AddComponentDto } from './dto/add-component.dto';
+import { FinalEvaluationDto, FinalDeliveryDto } from './dto/final-evaluation.dto';
 
 const PATIENTS_URL   = process.env.PATIENTS_SERVICE_URL   || 'http://patients:4010';
 const INTERNAL_TOKEN = process.env.INTERNAL_SERVICE_TOKEN || '';
@@ -107,6 +108,94 @@ export class ReceptionsService {
     if (!r) return null;
     if (!isProstheticsTabComplete(r)) return r.status;
     return this.advanceStatus(id, 'COMMITTEE_REVIEW', trigger, userId);
+  }
+
+  // ── التقييم النهائي والتسليم النهائي ──────────────────────────────────────
+
+  /** أقسامُ الرأي: لكلٍّ عمودُ كاتبٍ وتاريخٌ يُملآن حين يُرسَل الرأيُ وحدَه. */
+  private static readonly OPINION_FIELDS = [
+    'physioOpinion', 'departmentHeadOpinion', 'prosthetistOpinion', 'expertOpinion',
+  ] as const;
+
+  /** `null` لا 404 حين لا يكون شيءٌ قد حُفِظ بعد — بطلب الواجهة. */
+  async getFinalEvaluation(receptionId: string) {
+    await this.findReceptionOrThrow(receptionId);
+    const row = await this.prisma.orthoticsFinalEvaluation.findUnique({ where: { receptionId } });
+    if (!row) return null;
+    return this.withActorNames(row, [
+      ...ReceptionsService.OPINION_FIELDS.map((f) => `${f}By`),
+      'createdBy', 'updatedBy',
+    ]);
+  }
+
+  async upsertFinalEvaluation(receptionId: string, dto: FinalEvaluationDto, userId?: string) {
+    await this.findReceptionOrThrow(receptionId);
+
+    // الحقلُ الغائب لا يدخل `data` أصلاً، فلا يُمَسّ. و`null` المرسَل يُفرِّغه.
+    const data: Record<string, any> = {};
+    for (const [k, v] of Object.entries(dto)) {
+      if (v === undefined) continue;
+      data[k] = v;
+    }
+    // كاتبُ الرأي وتاريخُه — للأقسام المرسَلة وحدَها
+    const now = new Date();
+    for (const f of ReceptionsService.OPINION_FIELDS) {
+      if (f in data) { data[`${f}By`] = userId ?? null; data[`${f}At`] = now; }
+    }
+
+    const row = await this.prisma.orthoticsFinalEvaluation.upsert({
+      where:  { receptionId },
+      create: { receptionId, createdBy: userId, updatedBy: userId, ...data },
+      update: { updatedBy: userId, ...data },
+    });
+
+    // «جاهز للتسليم» باعتماد المدير الطبي وحدَه. ولا ينزل بإلغائه لاحقاً:
+    // `advanceStatus` لا يرجع للوراء، وهي قاعدةُ الواجهة نفسُها.
+    if (row.readyForDelivery === true) {
+      await this.advanceStatus(receptionId, 'FINAL_REVIEW', 'FINAL_EVALUATION_READY', userId);
+    }
+
+    return this.getFinalEvaluation(receptionId);
+  }
+
+  async getFinalDelivery(receptionId: string) {
+    await this.findReceptionOrThrow(receptionId);
+    const row = await this.prisma.orthoticsFinalDelivery.findUnique({ where: { receptionId } });
+    if (!row) return null;
+    return this.withActorNames(
+      { ...row, exitDate: row.exitDate ? row.exitDate.toISOString().slice(0, 10) : null },
+      ['createdBy', 'updatedBy', 'technicianId'],
+    );
+  }
+
+  async upsertFinalDelivery(receptionId: string, dto: FinalDeliveryDto, userId?: string) {
+    await this.findReceptionOrThrow(receptionId);
+
+    const data: Record<string, any> = {};
+    for (const [k, v] of Object.entries(dto)) {
+      if (v === undefined) continue;
+      data[k] = k === 'exitDate' && v ? new Date(v as string) : v;
+    }
+
+    const row = await this.prisma.orthoticsFinalDelivery.upsert({
+      where:  { receptionId },
+      create: { receptionId, createdBy: userId, updatedBy: userId, ...data },
+      update: { updatedBy: userId, ...data },
+    });
+
+    if (row.exitDate) {
+      await this.advanceStatus(receptionId, 'DELIVERED', 'FINAL_DELIVERY_SAVED', userId);
+    }
+
+    return this.getFinalDelivery(receptionId);
+  }
+
+  /** يُلحِق `<field>Name` لكلِّ عمودِ فاعل، بالاسم الجاري لا بنسخةٍ مخزَّنة. */
+  private async withActorNames<T extends Record<string, any>>(row: T, fields: string[]): Promise<T> {
+    const names = await this.resolveActorNames(fields.map((f) => row[f]));
+    const out: Record<string, any> = { ...row };
+    for (const f of fields) out[`${f}Name`] = row[f] ? (names[row[f]] ?? null) : null;
+    return out as T;
   }
 
   async deliver(id: string, userId: string) {

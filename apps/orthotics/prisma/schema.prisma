@@ -200,6 +200,8 @@ model OrthoticsReception {
   measurementSheets OrthoticsMeasurementSheet[]
   followUps         OrthoticsFollowUp[]
   components        OrthoticsComponent[]
+  finalEvaluation   OrthoticsFinalEvaluation?
+  finalDelivery     OrthoticsFinalDelivery?
 
   @@index([patientId])
   @@index([status])
@@ -294,5 +296,65 @@ model OrthoticsComponent {
 
   @@index([receptionId])
   @@map("orthotics_components")
+  @@schema("clinic_orthotics")
+}
+
+// التقييم النهائي لاستقبال المقومات — على نمط الأطراف الصناعية.
+// كل الحقول تقبل null: الواجهة تحفظ كل قسم وحده، والحقل الغائب لا يُمَسّ.
+model OrthoticsFinalEvaluation {
+  id          String             @id @default(uuid())
+  receptionId String             @unique
+  reception   OrthoticsReception @relation(fields: [receptionId], references: [id])
+
+  physioOpinion             String?   @db.Text
+  physioOpinionBy           String?
+  physioOpinionAt           DateTime?
+
+  departmentHeadOpinion     String?   @db.Text
+  departmentHeadOpinionBy   String?
+  departmentHeadOpinionAt   DateTime?
+
+  prosthetistOpinion        String?   @db.Text
+  prosthetistOpinionBy      String?
+  prosthetistOpinionAt      DateTime?
+
+  expertOpinion             String?   @db.Text
+  expertOpinionBy           String?
+  expertOpinionAt           DateTime?
+
+  // ثلاثيةٌ لا ثنائية: null تعني «لم يُحسَم بعد»، وهو غير «لا».
+  readyForDelivery          Boolean?
+  needsFollowUp             Boolean?
+  patientFileComplete       Boolean?
+
+  followUpPlan              String?   @db.Text
+  medicalDirectorNotes      String?   @db.Text
+  managerNotes              String?   @db.Text
+
+  createdBy   String?
+  updatedBy   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("orthotics_final_evaluations")
+  @@schema("clinic_orthotics")
+}
+
+// التسليم النهائي. القطع لا تُحفَظ هنا — تُقرأ من مسار components.
+model OrthoticsFinalDelivery {
+  id          String             @id @default(uuid())
+  receptionId String             @unique
+  reception   OrthoticsReception @relation(fields: [receptionId], references: [id])
+
+  exitDate       DateTime? @db.Date
+  deliveredCount Int?
+  technicianId   String?
+
+  createdBy   String?
+  updatedBy   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("orthotics_final_deliveries")
   @@schema("clinic_orthotics")
 }

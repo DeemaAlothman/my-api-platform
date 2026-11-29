@@ -13,6 +13,7 @@ import { PhysioAssessmentDto } from './dto/physio-assessment.dto';
 import { ProsthetistOpinionDto } from './dto/prosthetist-opinion.dto';
 import { AssignPractitionersDto } from './dto/assign-practitioners.dto';
 import { AddComponentDto } from './dto/add-component.dto';
+import { FinalEvaluationDto, FinalDeliveryDto } from './dto/final-evaluation.dto';
 import { SuitabilityDto } from './dto/suitability.dto';
 import { OrthoticsFollowUpDto } from './dto/follow-up.dto';
 import { CreateMeasurementSheetDto } from './dto/create-measurement-sheet.dto';
@@ -134,6 +135,33 @@ export class ReceptionsController {
   @Patch(':id/prosthetist-opinion')
   upsertProsthetistOpinion(@Param('id') id: string, @Body() dto: ProsthetistOpinionDto, @User() user: any) {
     return this.service.upsertProsthetistOpinion(id, dto, user.userId);
+  }
+
+  // ── التقييم النهائي والتسليم النهائي ──────────────────────────────
+  // القراءة تُرجِع null لا 404 حين لا شيءَ محفوظاً، والتعديلُ جزئيّ.
+
+  @Permission(PERMISSIONS.CLINIC_ORTHOTICS.VIEW)
+  @Get(':id/final-evaluation')
+  getFinalEvaluation(@Param('id') id: string) {
+    return this.service.getFinalEvaluation(id);
+  }
+
+  @Permission(PERMISSIONS.CLINIC_ORTHOTICS.EDIT)
+  @Patch(':id/final-evaluation')
+  upsertFinalEvaluation(@Param('id') id: string, @Body() dto: FinalEvaluationDto, @User() user: any) {
+    return this.service.upsertFinalEvaluation(id, dto, user.userId);
+  }
+
+  @Permission(PERMISSIONS.CLINIC_ORTHOTICS.VIEW)
+  @Get(':id/final-delivery')
+  getFinalDelivery(@Param('id') id: string) {
+    return this.service.getFinalDelivery(id);
+  }
+
+  @Permission(PERMISSIONS.CLINIC_ORTHOTICS.EDIT)
+  @Patch(':id/final-delivery')
+  upsertFinalDelivery(@Param('id') id: string, @Body() dto: FinalDeliveryDto, @User() user: any) {
+    return this.service.upsertFinalDelivery(id, dto, user.userId);
   }
 
   // ── قطع العرض الفني ──────────────────────────────────────────────
