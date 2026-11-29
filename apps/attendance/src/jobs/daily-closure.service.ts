@@ -7,6 +7,30 @@ export class DailyClosureService implements OnModuleInit {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * يومٌ عليه إجازةُ نصفِ يومٍ معتمدة لا يُولَّد له تعويضٌ تلقائي.
+   *
+   * الشرطُ يقرأ جدولَ الإجازات مباشرةً ولا يعتمد على حالةِ السجل (`status`)، لأن
+   * اعتمادَ نصفِ اليوم على يومٍ فيه بصمةُ دخولٍ — وهي عينُ حالةِ نصفِ اليوم، إذ
+   * يداوم الموظفُ نصفَ النهار فيبصم — يكتب `halfDayPeriod` وحدَه ويترك الحالةَ
+   * `PRESENT`. فكان اليومُ يبدو دواماً كاملاً، فيُحتسَب خروجُ الموظف ظهراً انصرافاً
+   * مبكراً بلا عذر، فيُقدَّم عنه طلبُ إجازةٍ ساعيةٍ تلقائيٌّ يأكل من رصيده الشهري.
+   *
+   * ولا يُغني عنه إضافةُ `HALF_DAY` إلى قوائم الاستثناء: الحالةُ لا تُكتَب أصلاً.
+   *
+   * @param alias اسمُ الجدول أو لقبُه داخل الاستعلام — ثابتٌ في الكود، لا مُدخَلَ مستخدم.
+   */
+  private static halfDayGuard(alias: string): string {
+    return `AND NOT EXISTS (
+             SELECT 1 FROM leaves.leave_requests hd
+             WHERE hd."employeeId" = ${alias}."employeeId"
+               AND hd."startDate"::date = ${alias}.date
+               AND hd."isHalfDay" = true
+               AND hd.status = 'APPROVED'
+               AND hd."deletedAt" IS NULL
+           )`;
+  }
+
   onModuleInit() {
     this.scheduleNextRun();
     this.scheduleNextTardinessReminder();
@@ -52,6 +76,7 @@ export class DailyClosureService implements OnModuleInit {
            AND ar."lateCompensatedMinutes" = 0
            AND ar."clockOutTime" IS NULL
            AND ar.status NOT IN ('ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK', 'HOLIDAY', 'WEEKEND', 'PARTIAL_LEAVE', 'HALF_DAY')
+           ${DailyClosureService.halfDayGuard('ar')}
            AND e."userId" IS NOT NULL
            AND e."deletedAt" IS NULL`,
         dateStr,
@@ -984,7 +1009,8 @@ export class DailyClosureService implements OnModuleInit {
          FROM attendance.attendance_records
          WHERE date = $1::date
            AND ("lateMinutes" > "lateCompensatedMinutes" OR "earlyLeaveMinutes" > "earlyLeaveCompensatedMinutes")
-           AND status NOT IN ('ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK', 'HOLIDAY', 'WEEKEND', 'PARTIAL_LEAVE', 'ABSENT')`,
+           AND status NOT IN ('ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK', 'HOLIDAY', 'WEEKEND', 'PARTIAL_LEAVE', 'ABSENT')
+           ${DailyClosureService.halfDayGuard('attendance_records')}`,
         dateStr,
       )) as Array<{
         id: string; employeeId: string;
@@ -1192,6 +1218,7 @@ export class DailyClosureService implements OnModuleInit {
          AND "earlyLeaveOffsetMinutes" = 0
          AND "earlyLeavePendingDeductionMinutes" = 0
          AND status NOT IN ('ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK', 'HOLIDAY', 'WEEKEND', 'PARTIAL_LEAVE', 'ABSENT')
+         ${DailyClosureService.halfDayGuard('attendance_records')}
        ORDER BY "employeeId" ASC, date ASC`,
       monthStart, monthEnd,
     )) as Array<{ id: string; employeeId: string; date: Date; earlyLeaveMinutes: number; earlyLeaveCompensatedMinutes: number }>;
@@ -1301,6 +1328,7 @@ export class DailyClosureService implements OnModuleInit {
          AND "tardinessOffsetMinutes" = 0
          AND "tardinessPendingDeductionMinutes" = 0
          AND status NOT IN ('ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK', 'HOLIDAY', 'WEEKEND', 'PARTIAL_LEAVE', 'ABSENT')
+         ${DailyClosureService.halfDayGuard('attendance_records')}
        ORDER BY "employeeId" ASC, date ASC`,
       monthStart, monthEnd,
     )) as Array<{ id: string; employeeId: string; date: Date; lateMinutes: number; lateCompensatedMinutes: number }>;
@@ -1532,6 +1560,7 @@ export class DailyClosureService implements OnModuleInit {
        WHERE ar.date >= $1::date AND ar.date <= $2::date
          AND (ar."lateMinutes" > 0 OR ar."earlyLeaveMinutes" > 0)
          AND ar.status NOT IN ('ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK', 'HOLIDAY', 'WEEKEND', 'PARTIAL_LEAVE', 'ABSENT')
+         ${DailyClosureService.halfDayGuard('ar')}
        ORDER BY ar."employeeId" ASC, ar.date ASC`,
       monthStart, monthEnd,
     )) as Array<{
