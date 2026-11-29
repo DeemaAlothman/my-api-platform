@@ -19,12 +19,60 @@ const ALLOWED_MIME = (process.env.ALLOWED_ATTACHMENT_MIME || [
   'application/vnd.openxmlformats-officedocument.presentationml.template',
   'application/vnd.oasis.opendocument.presentation',
   'text/csv', 'text/plain',
+  'text/html', 'application/rtf', 'text/rtf',
   'application/zip', 'application/x-zip-compressed',
   'application/vnd.rar', 'application/x-rar-compressed',
+  'application/x-7z-compressed',
+  'audio/mpeg', 'audio/mp4', 'audio/x-m4a', 'video/mp4',
   'application/octet-stream',
 ].join(',')).split(',');
 
-const OFFICE_EXTENSIONS = /\.(xlsx?|csv|ods|docx?|odt|txt|pdf|pptx?|potx|odp|zip|rar)$/i;
+const OFFICE_EXTENSIONS =
+  /\.(xlsx?|csv|ods|docx?|odt|txt|pdf|pptx?|potx|odp|zip|rar|7z|html?|rtf|mp3|mp4|m4a)$/i;
+
+/**
+ * امتداداتٌ يَعرضها المتصفِّحُ ويُنفِّذ ما فيها. ملفُّ HTML مرفوعٌ ثم مُعاد من
+ * نطاقنا يَعمل بصلاحيات المستخدم الذي فتحه — سكربتٌ مخزَّن (XSS) يقرأ جلسته.
+ * فتُسلَّم هذه حِملاً يُنزَّل لا صفحةً تُعرَض، ويُحيَّد نوعُها.
+ *
+ * و`svg` منها وإن لم تكن مسموحةً أصلاً: تَحمل `<script>` كما يَحمله HTML، فإن
+ * أُضيفت يوماً وجدت الحارسَ قائماً.
+ */
+export const RENDERABLE_EXTENSIONS = /\.(html?|svg|xht(ml)?|xml)$/i;
+
+/** الأنواعُ التي يَصحّ عرضُها داخل المتصفِّح — وما عداها يُنزَّل. */
+const INLINE_SAFE_MIME = new Set([
+  'image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf',
+]);
+
+/**
+ * ترويسةُ التسليم لمرفَق. القاعدةُ عكسُ ما كانت: `inline` لقائمةٍ قصيرةٍ آمنة،
+ * و`attachment` لكلِّ ما سواها — فنوعٌ جديد يُضاف غداً يَسقط في الجانب الآمن.
+ */
+export function deliveryHeaders(fileName: string, mimeType: string, fileSize: number) {
+  const renderable = RENDERABLE_EXTENSIONS.test(fileName);
+  const inline = !renderable && INLINE_SAFE_MIME.has(mimeType);
+  return {
+    // نوعٌ محيَّدٌ لما يُنفَّذ، حتى لو تلاعب أحدٌ بالنوع المخزَّن عند الرفع
+    'Content-Type': renderable ? 'application/octet-stream' : mimeType,
+    'Content-Disposition':
+      `${inline ? 'inline' : 'attachment'}; filename="${encodeURIComponent(fileName)}"`,
+    'Content-Length': String(fileSize),
+    // يَمنع المتصفِّحَ من تخمين النوع وتجاوزِ ما أعلنّاه
+    'X-Content-Type-Options': 'nosniff',
+  };
+}
+
+/** القائمةُ المسموحة، مصدرُها الكودُ وحدَه — تقرؤها الواجهةُ ولا تُكرِّرها. */
+export const ALLOWED_EXTENSIONS = [
+  'jpg', 'jpeg', 'png', 'gif', 'webp',
+  'pdf', 'doc', 'docx', 'odt', 'rtf',
+  'xls', 'xlsx', 'csv', 'ods',
+  'ppt', 'pptx', 'odp',
+  'txt', 'html', 'htm',
+  'zip', 'rar', '7z',
+  'mp3', 'mp4', 'm4a',
+];
 const UPLOAD_DIR = process.env.UPLOAD_DIR || '/app/uploads';
 
 @Injectable()

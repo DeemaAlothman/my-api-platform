@@ -9,6 +9,7 @@ import type { Response } from 'express';
 import * as fs from 'fs';
 import * as path from 'path';
 import { AttachmentsService } from './attachments.service';
+import { deliveryHeaders, ALLOWED_EXTENSIONS } from './attachments.service';
 import { JwtAuthGuard } from '@shared/auth';
 import { User } from '@shared/auth';
 import { PermissionsGuard } from '@shared';
@@ -77,11 +78,24 @@ export class AttachmentsController {
   ): Promise<StreamableFile> {
     const attachment = await this.attachmentsService.getFileInfo(attachmentId);
     const buffer = fs.readFileSync(attachment.fileUrl);
-    res.set({
-      'Content-Type': attachment.mimeType,
-      'Content-Disposition': `inline; filename="${encodeURIComponent(attachment.fileName)}"`,
-      'Content-Length': String(attachment.fileSize),
-    });
+    // الترويساتُ من موضعٍ واحد: `inline` لقائمةٍ آمنةٍ قصيرة، و`attachment`
+    // لما عداها، مع تحييدِ نوعِ ما يُنفَّذ في المتصفِّح و`nosniff`.
+    res.set(deliveryHeaders(attachment.fileName, attachment.mimeType, attachment.fileSize));
     return new StreamableFile(buffer);
+  }
+
+  /**
+   * القائمةُ المسموحة من مصدرها في الخادم، كي لا تُكتَب مرّتين فتَفترقا.
+   * مفتوحةٌ لمن يَقرأ بريدَه: ليس فيها سرٌّ، وتحتاجها شاشةُ الإرفاق قبل الرفع.
+   */
+  @Get('allowed-types')
+  @Permission('mail:read_own')
+  allowedTypes() {
+    return {
+      extensions: ALLOWED_EXTENSIONS,
+      maxSizeMb: MAX_MB,
+      // تُسلَّم تنزيلاً لا عرضاً — لئلّا تُنفَّذ من نطاقنا
+      alwaysDownloaded: ['html', 'htm'],
+    };
   }
 }
