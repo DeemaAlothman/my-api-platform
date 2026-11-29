@@ -3,6 +3,7 @@ import {
   ConflictException, ForbiddenException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { PERMISSIONS } from '@shared';
 import {
   CreatePhysioCaseDto, UpdatePhysioCaseDto, UpdatePhysioStatusDto, ListPhysioCasesQueryDto,
   ComplaintDto, EvaluationDto, PainMapDto, MedicalHistoryDto, SurgeryDto, ReplaceSurgeriesDto, TreatmentGoalsDto,
@@ -18,26 +19,26 @@ import {
 // معاينة الطبيب: الشكوى ← خريطة الألم ← التاريخ الطبي، ويمكن إنهاؤها أو إلغاؤها من أي مرحلة.
 // (التحويل لعلاج فيزيائي convert-to-physio لا يعتمد على المرحلة)
 const DOCTOR_EXAM_TRANSITIONS: Record<string, string[]> = {
-  INTAKE:          ['COMPLAINT', 'CANCELLED'],
-  COMPLAINT:       ['PAIN_MAP', 'COMPLETED', 'CANCELLED'],
-  PAIN_MAP:        ['MEDICAL_HISTORY', 'COMPLETED', 'CANCELLED'],
-  MEDICAL_HISTORY: ['COMPLETED', 'CANCELLED'],
-  COMPLETED: [],
+  INTAKE:          ['COMPLAINT', 'CANCELLED', 'DISCHARGED'],
+  COMPLAINT:       ['PAIN_MAP', 'COMPLETED', 'CANCELLED', 'DISCHARGED'],
+  PAIN_MAP:        ['MEDICAL_HISTORY', 'COMPLETED', 'CANCELLED', 'DISCHARGED'],
+  MEDICAL_HISTORY: ['COMPLETED', 'CANCELLED', 'DISCHARGED'],
+  COMPLETED: ['DISCHARGED'],
   CANCELLED: [],
 };
 
 const STATUS_TRANSITIONS: Record<string, string[]> = {
-  INTAKE:              ['COMPLAINT', 'CANCELLED'],
-  COMPLAINT:           ['PAIN_MAP', 'CANCELLED'],
-  PAIN_MAP:            ['MEDICAL_HISTORY', 'CANCELLED'],
-  MEDICAL_HISTORY:     ['GOALS', 'CANCELLED'],
-  GOALS:               ['POSTURAL_ASSESSMENT', 'CANCELLED'],
-  POSTURAL_ASSESSMENT: ['TREATMENT_PLAN', 'CANCELLED'], // خطة العلاج (Assessment)
-  TREATMENT_PLAN:      ['EVALUATION', 'CANCELLED'],      // خطة العلاج (Treatment)
-  EVALUATION:          ['ACTIVE_TREATMENT', 'CANCELLED'], // التقييم
-  ACTIVE_TREATMENT:    ['SUPERVISOR_REVIEW', 'CANCELLED'], // الجلسات العلاجية
-  SUPERVISOR_REVIEW:   ['DOCTOR_REVIEW', 'CANCELLED'],     // رأي رئيس القسم
-  DOCTOR_REVIEW:       ['COMPLETED', 'CANCELLED'],         // رأي الطبيب
+  INTAKE:              ['COMPLAINT', 'CANCELLED', 'DISCHARGED'],
+  COMPLAINT:           ['PAIN_MAP', 'CANCELLED', 'DISCHARGED'],
+  PAIN_MAP:            ['MEDICAL_HISTORY', 'CANCELLED', 'DISCHARGED'],
+  MEDICAL_HISTORY:     ['GOALS', 'CANCELLED', 'DISCHARGED'],
+  GOALS:               ['POSTURAL_ASSESSMENT', 'CANCELLED', 'DISCHARGED'],
+  POSTURAL_ASSESSMENT: ['TREATMENT_PLAN', 'CANCELLED', 'DISCHARGED'], // خطة العلاج (Assessment)
+  TREATMENT_PLAN:      ['EVALUATION', 'CANCELLED', 'DISCHARGED'],      // خطة العلاج (Treatment)
+  EVALUATION:          ['ACTIVE_TREATMENT', 'CANCELLED', 'DISCHARGED'], // التقييم
+  ACTIVE_TREATMENT:    ['SUPERVISOR_REVIEW', 'CANCELLED', 'DISCHARGED'], // الجلسات العلاجية
+  SUPERVISOR_REVIEW:   ['DOCTOR_REVIEW', 'CANCELLED', 'DISCHARGED'],     // رأي رئيس القسم
+  DOCTOR_REVIEW:       ['COMPLETED', 'CANCELLED', 'DISCHARGED'],         // رأي الطبيب
   COMPLETED:           ['DISCHARGED'],                     // مكتمل
   DISCHARGED:          [],
   CANCELLED:           [],
@@ -435,10 +436,20 @@ export class CasesService {
     });
   }
 
-  async updateStatus(id: string, dto: UpdatePhysioStatusDto) {
+  async updateStatus(id: string, dto: UpdatePhysioStatusDto, userId?: string, userPermissions: string[] = []) {
     const current = await this.findCaseOrThrow(id);
     const from = current.status as string;
     const to = dto.status as string;
+
+    // التخريجُ حقٌّ مستقلّ: من يَملك تعديلَ الحالة لا يَملك بالضرورة إنهاءَ
+    // علاجِ مريض. و403 هنا بطلبِ الواجهة صراحةً، بخلاف فلتر العرض الذي يُهمَل
+    // وسيطُه — هذا فعلٌ يُغيِّر الحالةَ ويُقفِلها، فلا يُمرَّر بصمت.
+    if (to === 'DISCHARGED' && !userPermissions.includes(PERMISSIONS.CLINIC_PHYSIO.DISCHARGE)) {
+      throw new ForbiddenException({
+        code: 'DISCHARGE_FORBIDDEN',
+        message: 'لا تملك صلاحية تخريج مريض العلاج الفيزيائي',
+      });
+    }
 
     // B11: تحقق أن الانتقال مسموح ضمن آلة الحالات
     const transitionMap = (current as any).caseType === 'DOCTOR_EXAM'
@@ -462,6 +473,9 @@ export class CasesService {
         ...(to === 'CANCELLED' && dto.cancellationReason
           ? { cancellationReason: dto.cancellationReason }
           : {}),
+        // من خرَّج المريض ومتى. تُكتَب مرّةً واحدة: الحالةُ تُقفَل بعدها،
+        // ولا انتقالَ من `DISCHARGED` إلى شيء، فلا تُدهَس قيمتُها.
+        ...(to === 'DISCHARGED' ? { dischargedBy: userId ?? null, dischargedAt: new Date() } : {}),
       },
     });
   }
@@ -1818,6 +1832,7 @@ export class CasesService {
     };
 
     add(c.createdAt, 'case_created', 'تم إنشاء الملف');
+    add((c as any).dischargedAt, 'discharged', 'تم تخريج المريض');
 
     if (c.treatmentPlan) {
       add(c.treatmentPlan.supervisorReviewedAt, 'supervisor_review', 'مراجعة المشرف لخطة العلاج');

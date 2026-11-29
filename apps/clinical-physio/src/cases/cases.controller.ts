@@ -4,6 +4,7 @@ import {
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { CasesService } from './cases.service';
+import { CaseWritableGuard } from '../common/guards/case-writable.guard';
 import { PdfService } from './pdf.service';
 import {
   CreatePhysioCaseDto, UpdatePhysioCaseDto, UpdatePhysioStatusDto, ListPhysioCasesQueryDto,
@@ -50,7 +51,9 @@ export class CasesInternalController {
 }
 
 @Controller('physio/cases')
-@UseGuards(JwtAuthGuard, PermissionsGuard)
+// CaseWritableGuard: يمنع أيَّ كتابةٍ على حالةٍ خُرِّجت — حارسٌ واحدٌ بدل شرطٍ
+// مكرَّرٍ في عشرات الدوال، على نمط حارس الأطراف الصناعية.
+@UseGuards(JwtAuthGuard, PermissionsGuard, CaseWritableGuard)
 export class CasesController {
   constructor(
     private readonly service: CasesService,
@@ -120,8 +123,8 @@ export class CasesController {
 
   @Put(':id/status')
   @Permission(PERMISSIONS.CLINIC_PHYSIO.CASE_CREATE)
-  updateStatus(@Param('id') id: string, @Body() dto: UpdatePhysioStatusDto) {
-    return this.service.updateStatus(id, dto);
+  updateStatus(@Param('id') id: string, @Body() dto: UpdatePhysioStatusDto, @User() user: any) {
+    return this.service.updateStatus(id, dto, user?.userId, user?.permissions ?? []);
   }
 
   // ── الشكوى المرضية (Medical Complaint) ──────────────────────────────────────

@@ -211,6 +211,9 @@ model PhysioCase {
   alleviatingOther    String?
 
   status              PhysioStatus @default(INTAKE)
+  // من خرّج المريض ومتى — يظهران في السجل الزمني للحالة
+  dischargedBy        String?
+  dischargedAt        DateTime?
   caseType            CaseType     @default(PHYSIO)
   convertedToCaseId   String?
   // القسم الذي حُوّلت إليه حالة المعاينة: PHYSIO | PROSTHETICS | PODIATRY | ORTHOTICS — تحويل واحد فقط لكل حالة
