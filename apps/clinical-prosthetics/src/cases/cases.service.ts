@@ -2601,6 +2601,14 @@ export class CasesService {
       fittingDate: dto.fittingDate ? new Date(dto.fittingDate) : undefined,
       generalNotes: dto.generalNotes,
       supervisorId: dto.supervisorId,
+      // رأيٌ يُكتَب مع الإنشاء يُختَم كاتبُه وتاريخُه، كما يفعل `patchFinalEvaluation`
+      // تماماً. لم يكن يُختَم، فبقي ثلاثةٌ وتسعون رأياً بلا كاتبٍ ولا تاريخ —
+      // أكثرُهم رأيُ رئيس القسم ورأيُ فنّي الأطراف.
+      ...Object.fromEntries(
+        CasesService.FINAL_EVAL_OPINIONS
+          .filter((o) => (dto as any)[o] !== undefined && (dto as any)[o] !== null && (dto as any)[o] !== '')
+          .flatMap((o) => [[`${o}By`, userId ?? null], [`${o}ByName`, userName ?? null], [`${o}At`, new Date()]]),
+      ),
       physioOpinion:                dto.physioOpinion,
       departmentHeadOpinion:        dto.departmentHeadOpinion,
       prosthetistOpinion:           dto.prosthetistOpinion,
@@ -2676,11 +2684,58 @@ export class CasesService {
     return { ...result, isLocked: !!result.medicalDirectorSignedAt };
   }
 
+  /** أقسامُ الرأي في التقييم النهائي — لكلٍّ `…By` و`…ByName` و`…At`. */
+  private static readonly FINAL_EVAL_OPINIONS = [
+    'physioOpinion', 'departmentHeadOpinion', 'prosthetistOpinion',
+    'prosthetistSupervisorOpinion', 'committeeHeadOpinion', 'expertOpinion',
+  ] as const;
+
   async getFinalEvaluation(caseId: string) {
     await this.findCaseOrThrow(caseId);
     const record = await this.prisma.finalEvaluation.findUnique({ where: { caseId } });
     if (!record) return null;
-    return { ...record, isLocked: !!record.medicalDirectorSignedAt };
+    const withNames = await this.resolveOpinionNames(record);
+    return { ...withNames, isLocked: !!record.medicalDirectorSignedAt };
+  }
+
+  /**
+   * يُركِّب `…ByName` من `…By` لحظةَ القراءة، ويُبقي المخزَّنَ حين لا يُعرَف المعرِّف.
+   *
+   * الاسمُ كان يُخزَّن من `fullName` في التوكن، وهو عمودٌ في `users.users` لا
+   * يَحمله إلا بعضُ الحسابات، ولم تكن التوكناتُ الأقدمُ تَحمله أصلاً — فبقي
+   * `…ByName` فارغاً في مئتين وأحدَ عشرَ رأياً لها كاتبٌ وتاريخٌ مسجَّلان.
+   *
+   * والتركيبُ من `users.employees` يُصلِحها جميعاً بلا أن تُمَسَّ بيانة، ويَبقى
+   * صحيحاً بعدُ: موظفٌ غُيِّر اسمُه يُقرَأ باسمه الجاري في كلِّ ما كتبه سابقاً.
+   * ولا شرطَ `deletedAt` عمداً — من غادر يبقى اسمُه على رأيه.
+   */
+  private async resolveOpinionNames<T extends Record<string, any>>(record: T): Promise<T> {
+    const byFields = [
+      ...CasesService.FINAL_EVAL_OPINIONS.map((o) => `${o}By`),
+      'createdBy',
+    ];
+    const ids = [...new Set(byFields.map((f) => record[f]).filter(Boolean) as string[])];
+    if (ids.length === 0) return record;
+
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ userId: string; name: string }>>(
+      `SELECT e."userId", e."firstNameAr" || ' ' || e."lastNameAr" AS name
+       FROM users.employees e
+       WHERE e."userId" = ANY($1::text[])`,
+      ids,
+    ).catch(() => []);
+
+    const byId: Record<string, string> = {};
+    for (const r of rows) if (r.userId) byId[r.userId] = r.name;
+
+    const out: Record<string, any> = { ...record };
+    for (const o of CasesService.FINAL_EVAL_OPINIONS) {
+      const id = record[`${o}By`];
+      // المخزَّنُ احتياطٌ: لو لم يُعرَف المعرِّفُ بقي الاسمُ القديم كما هو
+      if (id && byId[id]) out[`${o}ByName`] = byId[id];
+    }
+    const creator = record['createdBy'];
+    if (creator && byId[creator]) out['createdByName'] = byId[creator];
+    return out as T;
   }
 
   async directorSign(caseId: string, dto: DirectorSignDto, userId: string, ip: string) {
