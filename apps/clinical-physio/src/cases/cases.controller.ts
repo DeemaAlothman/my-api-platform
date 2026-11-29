@@ -67,7 +67,13 @@ export class CasesController {
 
   @Get()
   @Permission(PERMISSIONS.CLINIC_PHYSIO.CASE_VIEW)
-  findAll(@Query() query: ListPhysioCasesQueryDto) {
+  findAll(@Query() query: ListPhysioCasesQueryDto, @User() user: any) {
+    // الفلترُ لمن يَملك صلاحيتَه. ومن أرسله بلا أن يَملكها يُهمَل وسيطُه فيرى
+    // القائمةَ كاملة — لا 403: لا يَكشف الوسيطُ شيئاً لم يكن يراه أصلاً
+    // (القائمةُ محروسةٌ بـCASE_VIEW)، ورفضُ الطلب يُعطِّل شاشةً تعمل.
+    const allowed = Array.isArray(user?.permissions)
+      && user.permissions.includes(PERMISSIONS.CLINIC_PHYSIO.FILTER_PENDING_DOCTOR_REVIEW);
+    if (!allowed) delete (query as any).pendingDoctorReview;
     return this.service.findAll(query);
   }
 

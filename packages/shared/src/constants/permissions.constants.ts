@@ -293,6 +293,7 @@ export const PERMISSIONS = {
     SESSIONS_CREATE:   'clinic.physio.sessions.create',
     NOTIFY_INCOMPLETE_FORM: 'clinic.physio.notify_incomplete_form',
     CASE_ASSIGN: 'clinic.physio.case.assign', // رئيس القسم / مشرف المركز — تعيين معالج لحالة بانتظار التعيين
+    FILTER_PENDING_DOCTOR_REVIEW: 'clinic.physio.filter_pending_doctor_review', // إظهار فلتر «بانتظار رأي الطبيب» — لا تحرس نقطة وصول
   },
   CLINIC_PODIATRY: {
     RECEPTION_VIEW:   'clinic.podiatry.reception.view',

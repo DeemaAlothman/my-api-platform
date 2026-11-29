@@ -199,6 +199,31 @@ export class CasesService {
     });
   }
 
+  /**
+   * رأيُ الطبيب على خطة العلاج غائب. «فارغ» هنا يَشمل الفراغَ المحض، فنصٌّ
+   * كلُّه مسافاتٌ ليس رأياً.
+   */
+  static isDoctorReviewPending(plan: { doctorGaze?: string | null } | null | undefined): boolean {
+    return !plan?.doctorGaze || plan.doctorGaze.trim() === '';
+  }
+
+  /**
+   * معرِّفاتُ الحالات التي ينقصها رأيُ الطبيب — بـ`btrim` ليُطابِق
+   * `isDoctorReviewPending` حرفاً بحرف، فلا تَختلف العلامةُ عن الفلتر.
+   * والحالةُ بلا خطةِ علاجٍ أصلاً منتظِرةٌ كذلك.
+   */
+  private async pendingDoctorReviewIds(): Promise<string[]> {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT c.id
+       FROM clinic_physio.physio_cases c
+       LEFT JOIN clinic_physio.physio_treatment_plans p ON p."caseId" = c.id
+       WHERE c."deletedAt" IS NULL
+         AND c.status <> 'CANCELLED'
+         AND btrim(COALESCE(p."doctorGaze", '')) = ''`,
+    ).catch(() => []);
+    return rows.map((r) => r.id);
+  }
+
   async findAll(query: ListPhysioCasesQueryDto) {
     const { page = 1, limit = 20, patientId, status, caseType, physiotherapistId, awaitingAssignment } = query;
     const skip = (page - 1) * limit;
@@ -219,19 +244,35 @@ export class CasesService {
     }
     if (awaitingAssignment !== undefined) where.awaitingAssignment = awaitingAssignment;
 
+    // «بانتظار رأي الطبيب»: الشرطُ يدخل الاستعلامَ نفسَه لا يُرشَّح بعده، فيبقى
+    // الترقيمُ صحيحاً و`total` صادقاً. والمعرِّفاتُ تُجمَع بـSQL خام لأن «مسافاتٌ
+    // فقط» لا يُعبَّر عنها في Prisma: `btrim` لا مقابلَ له، فمطابقةُ `''` وحدَها
+    // كانت تُخرِج صفّاً فيه فراغٌ من الفلتر بينما تُظهِره العلامةُ منتظِراً.
+    if ((query as any).pendingDoctorReview === true) {
+      where.AND = [
+        ...(where.AND ?? []),
+        { id: { in: await this.pendingDoctorReviewIds() } },
+        { status: { not: 'CANCELLED' } },
+      ];
+    }
+
     const [items, total] = await Promise.all([
       this.prisma.physioCase.findMany({
         where, skip, take: limit,
         orderBy: { createdAt: 'desc' },
         include: {
-          treatmentPlan: { select: { id: true, status: true } },
+          treatmentPlan: { select: { id: true, status: true, doctorGaze: true } },
           _count: { select: { sessions: true } },
         },
       }),
       this.prisma.physioCase.count({ where }),
     ]);
     const nameMap = await this.resolvePatientNames(items.map((i) => i.patientId));
-    const enriched = items.map((i) => ({ ...i, patient: nameMap[i.patientId] ?? null }));
+    const enriched = items.map((i) => ({
+      ...i,
+      patient: nameMap[i.patientId] ?? null,
+      pendingDoctorReview: CasesService.isDoctorReviewPending(i.treatmentPlan),
+    }));
     return { items: enriched, total, page, limit };
   }
 
@@ -366,6 +407,7 @@ export class CasesService {
       patient: nameMap[c.patientId] ?? null,
       physiotherapists,
       physiotherapistNames: physiotherapists.map((t) => t.name).filter(Boolean) as string[],
+      pendingDoctorReview: CasesService.isDoctorReviewPending(treatmentPlan as any),
     };
   }
 

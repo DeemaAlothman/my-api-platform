@@ -2,7 +2,7 @@ import {
   IsString, IsOptional, IsBoolean, IsEnum, IsDateString,
   IsInt, IsArray, IsObject, Min, Max, ValidateNested, IsHexColor, ArrayMaxSize,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Type, Transform } from 'class-transformer';
 
 export class CustomPainTypeDto {
   @IsString()
@@ -207,6 +207,13 @@ export class ListPhysioCasesQueryDto {
 
   @IsOptional() @Type(() => Boolean) @IsBoolean()
   awaitingAssignment?: boolean;
+
+  // الحالات التي ينقصها رأيُ الطبيب على خطة العلاج. لا بدَّ من تعريفه هنا:
+  // `whitelist: true` يُسقِط ما ليس في الـDTO **بصمت**، فيُفلَت الفلترُ بلا خطأ.
+  // (و`false` لا معنى له: «المُراجَعة» ليست طلباً، فتُهمَل كغياب الوسيط)
+  @IsOptional() @IsBoolean()
+  @Transform(({ value }) => value === true || value === 'true')
+  pendingDoctorReview?: boolean;
 
   @IsOptional() @IsInt() @Min(1) @Type(() => Number)
   page?: number = 1;
