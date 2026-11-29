@@ -25,6 +25,19 @@ export const BODY_SIDES = ['RIGHT', 'LEFT'];
 export const MUSCLE_TONE_VALUES = ['NORMAL', 'SPASTIC', 'HYPOTONIC'];
 export const SENSATION_VALUES = ['INTACT', 'REDUCED', 'ABSENT'];
 
+// مجموعات القوة العضلية وقِيَمُها — مستقلّةٌ عن BODY_REGIONS: الطبيب يُقيِّم
+// أربعَ مجموعاتٍ لا ستَّ مناطق.
+export const MUSCLE_STRENGTH_GROUPS = ['THIGH', 'LEG_FOOT', 'FOREARM', 'UPPER_ARM'];
+export const MUSCLE_STRENGTH_VALUES = ['EXCELLENT', 'MODERATE', 'WEAK'];
+
+// سطرٌ واحد من تفصيل القوة العضلية: مجموعة + جهة، والقوةُ اختيارية
+// لأن الجهة قد تُحفَظ قبل أن يُقيِّمها الطبيب.
+export class MuscleStrengthDetailDto {
+  @IsIn(MUSCLE_STRENGTH_GROUPS, { message: 'مجموعة عضلية غير صالحة' }) group!: string;
+  @IsIn(BODY_SIDES, { message: 'جهة غير صالحة' }) side!: string;
+  @IsOptional() @IsIn(MUSCLE_STRENGTH_VALUES, { message: 'قيمة قوة عضلية غير صالحة' }) strength?: string;
+}
+
 // سطر واحد من تفصيل المقوية العضلية: منطقة + جهة، والمقوية اختيارية
 // لأن الجهة ممكن تنحفظ قبل ما الطبيب يختار المقوية.
 export class MuscleToneDetailDto {
@@ -95,6 +108,12 @@ export class DoctorAssessmentDto {
   @IsOptional() @IsString() legFootMuscleStrength?: string;
   @IsOptional() @IsString() upperArmMuscleStrength?: string;
   @IsOptional() @IsString() forearmMuscleStrength?: string;
+
+  // تفصيلُ القوة العضلية لكلِّ مجموعةٍ على كلِّ جانب. نفسُ قواعد muscleToneDetails:
+  // المصفوفةُ تُرسَل كاملةً وتستبدل القديمة، و [] تمسح الكل، وحذفُ الحقل يتركه كما هو.
+  // والحقولُ الأربعةُ القديمة أعلاه تبقى للقراءة في الاستقبالات القديمة ولا تُحذَف.
+  @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => MuscleStrengthDetailDto)
+  muscleStrengthDetails?: MuscleStrengthDetailDto[];
   // skinConditions: INTACT | PRESSURE_POINTS | EDEMA
   @IsOptional() @IsArray() @IsString({ each: true }) skinConditions?: string[];
   @IsOptional() @IsString() pressurePointsLocation?: string;

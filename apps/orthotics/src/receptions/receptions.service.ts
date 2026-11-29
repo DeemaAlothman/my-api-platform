@@ -490,6 +490,24 @@ export class ReceptionsService {
       });
     }
 
+    // لا يتكرَّر `group + side` في تفصيل القوة العضلية: سطران للمجموعة نفسِها
+    // على الجانب نفسِه تقييمان متناقضان لشيءٍ واحد، فيُرفَض الطلبُ بدل أن
+    // يُحفَظ ثم يُقرَأ أحدُهما دون الآخر على غير قاعدة.
+    if (Array.isArray(dto.muscleStrengthDetails)) {
+      const seen = new Set<string>();
+      for (const row of dto.muscleStrengthDetails) {
+        const key = `${row.group}|${row.side}`;
+        if (seen.has(key)) {
+          throw new BadRequestException({
+            code: 'MUSCLE_STRENGTH_DUPLICATE',
+            message: 'تكرار المجموعة العضلية على الجانب نفسه',
+            details: [{ group: row.group, side: row.side }],
+          });
+        }
+        seen.add(key);
+      }
+    }
+
     const data: any = { doctorAssessmentUpdatedAt: new Date(), doctorAssessmentUpdatedBy: userId };
     const fields: (keyof DoctorAssessmentDto)[] = [
       'diagnosisTypes', 'cerebralPalsyType', 'footDropCause', 'diagnosisOther',
@@ -498,6 +516,7 @@ export class ReceptionsService {
       'appliancesCount', 'appliancesDetails',
       'affectedLimbType', 'affectedSide', 'soundLimbDescription',
       'muscleTone', 'spasticityLevel', 'muscleToneDetails', 'sensation', 'sensationDetails',
+      'muscleStrengthDetails',
       'thighMuscleStrength', 'legFootMuscleStrength',
       'upperArmMuscleStrength', 'forearmMuscleStrength',
       'skinConditions', 'pressurePointsLocation',
