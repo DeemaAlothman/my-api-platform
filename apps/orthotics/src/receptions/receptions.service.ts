@@ -13,10 +13,36 @@ const PATIENTS_URL   = process.env.PATIENTS_SERVICE_URL   || 'http://patients:40
 const INTERNAL_TOKEN = process.env.INTERNAL_SERVICE_TOKEN || '';
 const WAREHOUSE_URL  = process.env.WAREHOUSE_SERVICE_URL  || 'http://warehouse:4018';
 
-// حالات الاستقبال بترتيبها — الحالة تتقدّم فقط ولا ترجع للخلف
-export const RECEPTION_STATUSES = ['IN_EXAMINATION', 'EXAMINED', 'MEASURED', 'DELIVERED'] as const;
+// حالات الاستقبال بترتيبها — الحالة تتقدّم فقط ولا ترجع للخلف.
+// الرموز هي عينُ رموز الأطراف الصناعية، بطلبِ فريق الواجهة ليكون العرضُ واحداً.
+export const RECEPTION_STATUSES = [
+  'INTAKE', 'ASSESSMENT', 'COMMITTEE_REVIEW', 'FITTING', 'FINAL_REVIEW', 'DELIVERED',
+] as const;
 export type ReceptionStatus = (typeof RECEPTION_STATUSES)[number];
 const STATUS_RANK: Record<string, number> = Object.fromEntries(RECEPTION_STATUSES.map((s, i) => [s, i]));
+
+/**
+ * الرموزُ المحفوظة قبل إعادة التسمية، ومقابلُها الجديد.
+ *
+ * يُحوِّلها ترحيلٌ مرافقٌ لهذا النشر، لكنَّ الخريطةَ تبقى عمداً: الترحيلُ والخدمةُ
+ * لا يَبدآن في اللحظة نفسِها، فأيُّهما سبق وَجد الآخرُ رموزاً لا يَعرفها. وبغير
+ * هذه الخريطة تُقرَأ الرتبةُ `-1` في تلك النافذة، فتتقدَّم حالةٌ إلى الوراء.
+ * وتبقى كذلك حارساً لصفٍّ قديمٍ لم يَطَله التحويل لأيِّ سبب.
+ */
+const LEGACY_STATUS: Record<string, ReceptionStatus> = {
+  IN_EXAMINATION: 'ASSESSMENT',
+  EXAMINED:       'COMMITTEE_REVIEW',
+  MEASURED:       'FITTING',
+};
+
+/** رتبةُ الحالة، للرمز الجديد أو القديم على السواء. و`-1` لما لا يُعرَف. */
+const rankOf = (s: string | null | undefined): number => {
+  if (!s) return -1;
+  const direct = STATUS_RANK[s];
+  if (direct !== undefined) return direct;
+  const legacy = LEGACY_STATUS[s];
+  return legacy !== undefined ? STATUS_RANK[legacy] : -1;
+};
 
 const hasText = (v: unknown) => typeof v === 'string' && v.trim().length > 0;
 const hasItems = (v: unknown) => Array.isArray(v) && v.some((x) => hasText(x));
@@ -52,7 +78,7 @@ export class ReceptionsService {
     const row = await this.prisma.orthoticsReception.findFirst({ where: { id }, select: { status: true } });
     if (!row) return target;
     const from = row.status;
-    if ((STATUS_RANK[from] ?? -1) >= STATUS_RANK[target]) return from;
+    if (rankOf(from) >= STATUS_RANK[target]) return from;
 
     const res = await this.prisma.orthoticsReception.updateMany({
       where: { id, status: from },
@@ -80,22 +106,25 @@ export class ReceptionsService {
     const r = await this.prisma.orthoticsReception.findFirst({ where: { id } });
     if (!r) return null;
     if (!isProstheticsTabComplete(r)) return r.status;
-    return this.advanceStatus(id, 'EXAMINED', trigger, userId);
+    return this.advanceStatus(id, 'COMMITTEE_REVIEW', trigger, userId);
   }
 
   async deliver(id: string, userId: string) {
     const r = await this.findReceptionOrThrow(id);
     if (r.status === 'DELIVERED') throw new BadRequestException('تم تسليم هذا الاستقبال مسبقاً');
-    if (r.status !== 'MEASURED') {
+    // بالرتبة لا بمطابقة الرمز: ليَقبل المحفوظَ القديم (`MEASURED`) والجديدَ
+    // (`FITTING`) وما بعدَه، فلا يُرفَض تسليمٌ مشروع في نافذة التحويل.
+    if (rankOf(r.status) < STATUS_RANK['FITTING']) {
       throw new BadRequestException('لا يمكن التسليم قبل أخذ القياس — يجب أن تكون الحالة «أُخذ القياس»');
     }
     // مشروط بـ MEASURED حتى لا يُسلَّم مرتين بطلبين متزامنين
     const res = await this.prisma.orthoticsReception.updateMany({
-      where: { id, status: 'MEASURED', deletedAt: null },
+      // مشروطٌ بالحالة المقروءة نفسِها لا برمزٍ ثابت — فيَصحّ للقديم والجديد
+      where: { id, status: r.status, deletedAt: null },
       data: { status: 'DELIVERED', deliveredAt: new Date(), deliveredBy: userId },
     });
     if (res.count === 0) throw new BadRequestException('تغيّرت حالة الاستقبال — أعد تحميل الصفحة');
-    await this.logStatusChange(id, 'MEASURED', 'DELIVERED', 'DELIVER_BUTTON', userId);
+    await this.logStatusChange(id, r.status, 'DELIVERED', 'DELIVER_BUTTON', userId);
     return this.findOne(id);
   }
 
@@ -130,6 +159,8 @@ export class ReceptionsService {
         patientId,
         createdBy: createdBy || 'system',
         practitionerIds: specialistId ? [specialistId] : [],
+        // مُعالِجٌ معيَّنٌ منذ الإنشاء ← «معاينة» مباشرةً، وإلا «استقبال»
+        status: specialistId ? 'ASSESSMENT' : 'INTAKE',
       },
     });
     return { id: reception.id };
@@ -490,8 +521,15 @@ export class ReceptionsService {
       data: { practitionerIds: dto.practitionerIds },
     });
 
+    // تعيينُ فريقِ المعالجين ← «معاينة». وتفريغُ القائمة لا يُرجِع الحالةَ:
+    // `advanceStatus` لا يَنزل، وهو المطلوب — المرحلةُ تمشي إلى الأمام فقط.
+    let status = updated.status;
+    if (dto.practitionerIds.length > 0) {
+      status = await this.advanceStatus(id, 'ASSESSMENT', 'PRACTITIONERS_ASSIGNED');
+    }
+
     await this.notifyNewPractitioners(id, updated.patientId, newlyAdded);
-    return updated;
+    return { ...updated, status };
   }
 
   async findMyPatients(practitionerId: string) {
@@ -757,7 +795,7 @@ export class ReceptionsService {
       },
     });
     // أول ورقة قياس ← «أُخذ القياس» مباشرة، حتى لو التاب مش مكتمل (الحالة = أبعد خطوة)
-    const receptionStatus = await this.advanceStatus(receptionId, 'MEASURED', 'MEASUREMENT_SHEET_CREATED', userId);
+    const receptionStatus = await this.advanceStatus(receptionId, 'FITTING', 'MEASUREMENT_SHEET_CREATED', userId);
     return { ...sheet, receptionStatus };
   }
 
