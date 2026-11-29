@@ -154,6 +154,14 @@ model InterviewEvaluation {
 }
 
 // قائمة المواهب — علامة محلية على طلب توظيف (الطلبات نفسها في API الموقع الخارجي)
+model NotifiedApplication {
+  applicationId String   @id
+  notifiedAt    DateTime @default(now())
+
+  @@map("notified_applications")
+  @@schema("jobs")
+}
+
 model TalentFlag {
   jobApplicationId String   @id
   markedBy         String?

@@ -649,6 +649,7 @@ enum NotificationType {
   INVENTORY_REQUEST
   INVENTORY_REQUEST_UPDATE
   PATIENT_SURVEY_REQUIRED
+  JOB_APPLICATION_SUBMITTED
 }
 
 // ─── Onboarding / Offboarding ───────────────────────────────────────────────
