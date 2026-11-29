@@ -7,7 +7,7 @@ import { CasesService } from './cases.service';
 import { PdfService } from './pdf.service';
 import {
   CreatePhysioCaseDto, UpdatePhysioCaseDto, UpdatePhysioStatusDto, ListPhysioCasesQueryDto,
-  ComplaintDto, EvaluationDto, PainMapDto, MedicalHistoryDto, SurgeryDto, TreatmentGoalsDto,
+  ComplaintDto, EvaluationDto, PainMapDto, MedicalHistoryDto, SurgeryDto, ReplaceSurgeriesDto, TreatmentGoalsDto,
   PosturalAssessmentDto, TreatmentPlanDto, SupervisorReviewDto, DoctorReviewDto, PlanSignDto,
   PhysioSessionDto, UpdateSessionDto, FinalSummaryDto,
   PhysioFollowUpDto, UpdateFollowUpDto, AssignTherapistDto,
@@ -158,6 +158,13 @@ export class CasesController {
   @Permission(PERMISSIONS.CLINIC_PHYSIO.ASSESSMENT_CREATE)
   addSurgery(@Param('id') id: string, @Body() dto: SurgeryDto) {
     return this.service.addSurgery(id, dto);
+  }
+
+  // استبدالُ القائمة كلِّها — السبيلُ الوحيد للتعديل والحذف. `[]` تُفرِغ القائمة.
+  @Put(':id/medical-history/surgeries')
+  @Permission(PERMISSIONS.CLINIC_PHYSIO.ASSESSMENT_CREATE)
+  replaceSurgeries(@Param('id') id: string, @Body() dto: ReplaceSurgeriesDto, @User() user: any) {
+    return this.service.replaceSurgeries(id, dto, user);
   }
 
   // ── الملاحظات والتقييم (Notes & Evaluation) ──────────────────────────────────

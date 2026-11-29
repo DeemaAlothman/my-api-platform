@@ -5,7 +5,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CreatePhysioCaseDto, UpdatePhysioCaseDto, UpdatePhysioStatusDto, ListPhysioCasesQueryDto,
-  ComplaintDto, EvaluationDto, PainMapDto, MedicalHistoryDto, SurgeryDto, TreatmentGoalsDto,
+  ComplaintDto, EvaluationDto, PainMapDto, MedicalHistoryDto, SurgeryDto, ReplaceSurgeriesDto, TreatmentGoalsDto,
   PosturalAssessmentDto, TreatmentPlanDto, SupervisorReviewDto, DoctorReviewDto, PlanSignDto,
   PhysioSessionDto, UpdateSessionDto, FinalSummaryDto,
   PhysioFollowUpDto, UpdateFollowUpDto, CaseType,
@@ -721,6 +721,66 @@ export class CasesService {
         type: dto.type,
         order: dto.order,
       },
+    });
+  }
+
+  /**
+   * استبدالُ قائمةِ العمليات كلِّها. السبيلُ الوحيد للتعديل والحذف: لم يكن ثمّةَ
+   * إلا إضافةُ عمليةٍ واحدة، فكان تصحيحُ المستخدم يضيع.
+   *
+   * وهو يَحذف أسطراً محفوظةً حذفاً فعلياً — فلا `deletedAt` في `Surgery` — فتُكتَب
+   * القائمةُ السابقة في سجلِّ التدقيق **قبل** الحذف. وإن تعذَّر تسجيلُها لم يُحذَف
+   * شيء: لا تُمحى بيانةٌ لا نَملك أثرَها. ومُعترِضُ التدقيق يُسجِّل الجسمَ المرسَل
+   * (القائمةَ الجديدة) في سطرٍ آخر، فيجتمع «قبل» و«بعد».
+   *
+   * والكلُّ في معاملةٍ واحدة: إمّا تمَّ الاستبدالُ كلُّه، وإمّا بقي المحفوظُ كما هو.
+   */
+  async replaceSurgeries(caseId: string, dto: ReplaceSurgeriesDto, user?: any) {
+    await this.findCaseOrThrow(caseId);
+    let history = await this.prisma.medicalHistory.findUnique({ where: { caseId } });
+    if (!history) history = await this.prisma.medicalHistory.create({ data: { caseId } });
+    const historyId = history.id;
+    const incoming = dto.surgeries ?? [];
+
+    await this.prisma.$transaction(async (tx) => {
+      const previous = await tx.surgery.findMany({
+        where: { historyId },
+        orderBy: { order: 'asc' },
+        select: { id: true, name: true, date: true, type: true, order: true },
+      });
+
+      // لا `catch` هنا عن عمد: فشلُ التسجيل يُفشِل الاستبدالَ كلَّه فيبقى المحفوظ
+      if (previous.length > 0) {
+        await tx.$executeRawUnsafe(
+          `INSERT INTO public.audit_logs
+             ("userId", username, action, resource, "resourceId", method, path, metadata, "createdAt")
+           VALUES ($1, $2, 'SURGERIES_REPLACED', 'physio-medical-history', $3, 'PUT', $4, $5::jsonb, NOW())`,
+          user?.userId ?? null,
+          user?.username ?? null,
+          caseId,
+          `/physio/cases/${caseId}/medical-history/surgeries`,
+          JSON.stringify({ previousSurgeries: previous, newCount: incoming.length }),
+        );
+      }
+
+      await tx.surgery.deleteMany({ where: { historyId } });
+      if (incoming.length > 0) {
+        await tx.surgery.createMany({
+          data: incoming.map((s, i) => ({
+            historyId,
+            name: s.name,
+            date: s.date,
+            type: s.type,
+            // الترتيبُ المرسَل يُحترَم، وموضعُه في القائمة بديلٌ عند غيابه
+            order: s.order ?? i + 1,
+          })),
+        });
+      }
+    });
+
+    return this.prisma.surgery.findMany({
+      where: { historyId },
+      orderBy: { order: 'asc' },
     });
   }
 

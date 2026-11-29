@@ -1,6 +1,6 @@
 import {
   IsString, IsOptional, IsBoolean, IsEnum, IsDateString,
-  IsInt, IsArray, IsObject, Min, Max, ValidateNested, IsHexColor,
+  IsInt, IsArray, IsObject, Min, Max, ValidateNested, IsHexColor, ArrayMaxSize,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
@@ -494,6 +494,21 @@ export class ImagingProcedureDto {
 
   @IsOptional() @IsString()
   description?: string;
+}
+
+/**
+ * استبدالُ قائمةِ العمليات كلِّها دفعةً واحدة.
+ *
+ * القائمةُ المرسَلة تَحلُّ محلَّ المحفوظ، والقائمةُ الفارغة تعني «لا عمليات». وهو السبيلُ
+ * الوحيد للتعديل والحذف: لم يكن ثمّةَ إلا إضافةُ عمليةٍ واحدة، فكان ما يُصحِّحه
+ * المستخدمُ يضيع.
+ */
+export class ReplaceSurgeriesDto {
+  @IsArray()
+  @ArrayMaxSize(5, { message: 'الحد الأقصى 5 عمليات' })
+  @ValidateNested({ each: true })
+  @Type(() => SurgeryDto)
+  surgeries: SurgeryDto[];
 }
 
 export class SurgeryDto {
