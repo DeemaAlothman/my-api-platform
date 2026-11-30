@@ -252,8 +252,10 @@ export class BackfillService {
       const overtimeRaw = Math.floor((rec.clockOutTime.getTime() - scheduledEnd.getTime()) / 60000);
 
       lateMinutes = Math.max(0, lateRaw - (s.lateToleranceMin || 0));
-      const earlyArrivalMinutes = Math.max(0, -lateRaw);
-      earlyLeaveMinutes = Math.max(0, earlyRaw - (s.earlyLeaveToleranceMin || 0) - earlyArrivalMinutes);
+      // الحضورُ المبكر لم يَعد يُسامِح في الانصراف المبكر (قرارُ الإدارة 2026-11-30).
+      // يُرفَع من هنا أيضاً وإن كان المسارُ يدوياً، وإلا أعاد إدخالَ الاختلاف
+      // في أيِّ يومٍ يُعالَج به.
+      earlyLeaveMinutes = Math.max(0, earlyRaw - (s.earlyLeaveToleranceMin || 0));
 
       if (s.allowOvertime && overtimeRaw > 0) {
         const maxMin = s.maxOvertimeHours ? s.maxOvertimeHours * 60 : Infinity;

@@ -630,7 +630,6 @@ export class PayrollService {
 
         const rawLateBeforeLeave = Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000));
         const excessAtEnd = clockOut ? Math.max(0, Math.round((clockOut.getTime() - schedEnd.getTime()) / 60000)) : 0;
-        const earlyArrival = Math.max(0, Math.round((schedStart.getTime() - clockIn.getTime()) / 60000));
         const rawEarlyLeaveBeforeLeave = clockOut ? Math.max(0, Math.round((schedEnd.getTime() - clockOut.getTime()) / 60000)) : 0;
 
         // طرح الإجازة الساعية اليدوية المعتمدة المطابقة لبداية/نهاية الدوام (غياب معتمد رسمياً)
@@ -645,9 +644,9 @@ export class PayrollService {
         const chargeableLate = isJustifiedLateDay ? 0 : Math.max(0, rawLate - lateForgiven);
         correctedTotalLateMinutes += chargeableLate;
 
-        // الانصراف المبكر: يُسامح منه بحد أقصى GRACE_PERIOD_MINUTES دقيقة إذا جا بدري بهذا القدر أو أكثر
-        const earlyLeaveForgiven = Math.min(earlyArrival, GRACE_PERIOD_MINUTES);
-        const chargeableEarlyLeave = isJustifiedEarlyLeaveDay ? 0 : Math.max(0, rawEarlyLeave - earlyLeaveForgiven);
+        // الانصرافُ المبكر: لم يَعد الحضورُ المبكر يُسامِح فيه (قرارُ الإدارة
+        // 2026-11-30). ومسامحةُ التأخير بالبقاء بعد الدوام أعلاه باقيةٌ كما هي.
+        const chargeableEarlyLeave = isJustifiedEarlyLeaveDay ? 0 : rawEarlyLeave;
         correctedTotalEarlyLeaveMinutes += chargeableEarlyLeave;
 
         // يُجمَّع الحدث هون فقط؛ الاستهلاك الفعلي من الرصيد المشترك يصير أدناه بترتيب زمني واحد

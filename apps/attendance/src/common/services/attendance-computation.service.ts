@@ -87,7 +87,9 @@ export class AttendanceComputationService {
       : 0;
 
     const earlyLeaveMinutes = clockOut && clockOut < shiftEnd
-      ? Math.max(0, Math.floor((shiftEnd.getTime() - clockOut.getTime()) / 60000) - schedule.earlyLeaveToleranceMin - earlyArrivalMinutes)
+      // لا مسامحةَ بالحضور المبكر (قرارُ الإدارة 2026-11-30). وهذه الخدمةُ غيرُ
+      // موصولةٍ بنداء — تُرفَع منها القاعدةُ كذلك لئلا تَعود إن وُصِلت يوماً.
+      ? Math.max(0, Math.floor((shiftEnd.getTime() - clockOut.getTime()) / 60000) - schedule.earlyLeaveToleranceMin)
       : 0;
 
     let status = 'PRESENT';

@@ -112,7 +112,6 @@ export class UnifiedComputationService {
     let earlyLeaveMinutes = 0;
     let overtimeMinutes = 0;
     let lateCompensatedMinutes = 0;
-    let earlyArrivalMinutes = 0;
 
     if (req.clockInTime) {
       // التأخير = (وقت الدخول الفعلي - وقت البداية) مطروحاً منه tolerance
@@ -122,20 +121,21 @@ export class UnifiedComputationService {
       );
       lateMinutes = Math.max(0, lateRaw - (schedule.lateToleranceMin ?? 0));
 
-      // الحضور المبكر: دقائق قبل بداية الوردية
-      earlyArrivalMinutes = Math.max(
-        0,
-        Math.round((scheduledStart.getTime() - req.clockInTime.getTime()) / 60000),
-      );
     }
 
     if (req.clockOutTime) {
-      // الخروج المبكر = (وقت النهاية - وقت الخروج الفعلي) مطروحاً منه tolerance ثم مطروحاً من الحضور المبكر
+      // الخروج المبكر = (وقت النهاية - وقت الخروج الفعلي) مطروحاً منه tolerance.
+      //
+      // ولم يَعد الحضورُ المبكر يُسامِح فيه (قرارُ الإدارة 2026-11-30): من يَحضر
+      // مبكراً ثم يَنصرف مبكراً يُحتسَب انصرافُه انصرافاً مبكراً. وكان يُطرَح منه
+      // هنا **بلا سقف** بينما تَطرحه شاشةُ السجلّ والرواتبُ بسقف خمسَ عشرةَ دقيقة،
+      // فكان اليومُ الواحد يُعطي رقمين مختلفين حسب من يَسأل — وهو ما ظهر عند
+      // أسامة وفاطمة. وبرفعِ القاعدة من المواضع كلِّها يَسقط الاختلافُ معها.
       const earlyRaw = Math.max(
         0,
         Math.round((scheduledEnd.getTime() - req.clockOutTime.getTime()) / 60000),
       );
-      earlyLeaveMinutes = Math.max(0, earlyRaw - (schedule.earlyLeaveToleranceMin ?? 0) - earlyArrivalMinutes);
+      earlyLeaveMinutes = Math.max(0, earlyRaw - (schedule.earlyLeaveToleranceMin ?? 0));
 
       // إصلاح 0.5.1: الأوفرتايم بعد طرح دقائق التعويض، والتعويض فقط للتأخير ≤ 15 دقيقة
       if (schedule.allowOvertime && req.clockOutTime > scheduledEnd) {

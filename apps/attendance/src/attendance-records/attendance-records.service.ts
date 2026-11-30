@@ -631,7 +631,6 @@ export class AttendanceRecordsService {
         const morningCoverage = morningCoverageByEmployeeDate.get(coverageKey) ?? 0;
         const eveningCoverage = eveningCoverageByEmployeeDate.get(coverageKey) ?? 0;
         const rawLate = Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000) - morningCoverage);
-        const earlyArrival = Math.max(0, Math.round((schedStart.getTime() - clockIn.getTime()) / 60000));
 
         if (justifiedLateRecordIds.has(record.id)) {
           displayLateMinutes = 0;
@@ -644,9 +643,10 @@ export class AttendanceRecordsService {
         if (justifiedEarlyLeaveRecordIds.has(record.id)) {
           displayEarlyLeaveMinutes = 0;
         } else if (clockOut) {
+          // الحضورُ المبكر لم يَعد يُسامِح في الانصراف المبكر (قرارُ الإدارة
+          // 2026-11-30). ومسامحةُ التأخير بالبقاء بعد الدوام أعلاه باقيةٌ كما هي.
           const rawEarlyLeave = Math.max(0, Math.round((schedEnd.getTime() - clockOut.getTime()) / 60000) - eveningCoverage);
-          const earlyLeaveForgiven = Math.min(earlyArrival, GRACE_PERIOD_MINUTES);
-          displayEarlyLeaveMinutes = Math.max(0, rawEarlyLeave - earlyLeaveForgiven);
+          displayEarlyLeaveMinutes = rawEarlyLeave;
         } else {
           displayEarlyLeaveMinutes = 0;
         }
@@ -991,12 +991,12 @@ export class AttendanceRecordsService {
       const clockIn = new Date((record as any).clockInTime);
       const clockOut = (record as any).clockOutTime ? new Date((record as any).clockOutTime) : null;
       const rawLate = Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000) - morningLeaveCoverageMinutes);
-      const earlyArrival = Math.max(0, Math.round((schedStart.getTime() - clockIn.getTime()) / 60000));
       const excessAtEnd = clockOut ? Math.max(0, Math.round((clockOut.getTime() - schedEnd.getTime()) / 60000)) : 0;
       const rawEarlyLeave = clockOut ? Math.max(0, Math.round((schedEnd.getTime() - clockOut.getTime()) / 60000) - eveningLeaveCoverageMinutes) : 0;
 
       computedLateMinutes = Math.max(0, rawLate - Math.min(excessAtEnd, GRACE_PERIOD_MINUTES));
-      computedEarlyLeaveMinutes = Math.max(0, rawEarlyLeave - Math.min(earlyArrival, GRACE_PERIOD_MINUTES));
+      // الحضورُ المبكر لم يَعد يُسامِح في الانصراف المبكر (قرارُ الإدارة 2026-11-30)
+      computedEarlyLeaveMinutes = rawEarlyLeave;
     }
 
     // 1) تبريرات التأخير/الخروج المبكر المرتبطة بهذا السجل بالذات
