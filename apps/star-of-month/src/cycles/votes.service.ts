@@ -146,11 +146,22 @@ export class VotesService {
     if (cycle.status !== 'VOTING') {
       throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'التصويت مغلق حالياً' });
     }
-    const candidate = cycle.candidates.find((c) => c.company === dto.company && c.employeeId === dto.candidateId);
+    // يُقبَل `candidateId` معرِّفَ موظفٍ أو معرِّفَ سطرِ المرشح: الاسمُ يقول
+    // «مرشح» والردُّ يَحمل الحقلين معاً، فإرسالُ معرِّف السطر خطأٌ متوقَّع — وهو
+    // ما وقع فعلاً. التوسيعُ لا يُضيِّق شيئاً، والمعرِّفان UUID فلا تضاربَ بينهما.
+    const candidate = cycle.candidates.find(
+      (c) => c.company === dto.company
+        && (c.employeeId === dto.candidateId || c.id === dto.candidateId),
+    );
     if (!candidate) throw new NotFoundException({ code: 'CANDIDATE_NOT_FOUND', message: 'المرشح غير موجود بهذه القائمة' });
 
+    // 🔴 ما يُخزَّن ويُقارَن هو معرِّفُ الموظف المستخرَجُ من المرشح، لا ما وصل في
+    // الطلب. فلو خُزِّن الخامُ لدخل معرِّفُ سطرٍ في عمودٍ معناه «معرِّف موظف»،
+    // فاختلَّ عدُّ النتائج وفحصُ «لا تصوِّت لنفسك» معاً.
+    const candidateEmployeeId = candidate.employeeId;
+
     const voter = await this.resolveVoter(userId);
-    if (voter.employeeId === dto.candidateId) {
+    if (voter.employeeId === candidateEmployeeId) {
       throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'لا يمكنك التصويت لنفسك' });
     }
     if (role === 'PEER' && voter.company !== dto.company) {
@@ -163,7 +174,7 @@ export class VotesService {
           cycleId: cycle.id,
           company: dto.company,
           voterEmployeeId: voter.employeeId,
-          candidateEmployeeId: dto.candidateId,
+          candidateEmployeeId,
           voterRole: role as any,
         },
       });
