@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { AbsenceWarningsService } from './absence-warnings.service';
 import { DailyClosureService } from './daily-closure.service';
 import { DailyClosureController } from './daily-closure.controller';
 import { BackfillService } from './backfill.service';
@@ -10,6 +11,7 @@ import { AttendanceComputationService } from '../common/services/attendance-comp
 @Module({
   controllers: [DailyClosureController],
   providers: [
+    AbsenceWarningsService,
     DailyClosureService,
     BackfillService,
     PrismaService,

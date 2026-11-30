@@ -438,6 +438,7 @@ export class AttendanceJustificationsService {
         'Your attendance justification has been approved by HR',
         id,
       );
+      await this.issueWarningIfRequested(dto, justification, hrId);
       return this.findOne(id);
     } else if (dto.decision === 'APPROVE_WITH_DEDUCTION') {
       // HR وافقت مع خصم: التبرير مقبول (لا يُحتسب رفضاً ولا يدخل بعدّاد التبريرات المرفوضة)،
@@ -453,14 +454,26 @@ export class AttendanceJustificationsService {
           hrNotesAr: dto.notesAr,
         },
       });
-      await this.applyDeduction(id, justification.alertId);
+      // الخصمُ من الرصيد السنوي بديلٌ عن خصم الوقت لا إضافةٌ إليه — وإلا خُصِم
+      // الموظفُ مرّتين عن اليوم نفسِه. وحين يُغفَل الحقلُ يبقى السلوكُ القائم.
+      if (dto.deductFrom === 'ANNUAL_LEAVE') {
+        await this.deductFromAnnualLeave(justification.employeeId, dto.leaveDays ?? 1, id, hrId);
+      } else {
+        await this.applyDeduction(id, justification.alertId);
+      }
+      const fromLeave = dto.deductFrom === 'ANNUAL_LEAVE';
       await this.notifyEmployee(
         justification.employeeId,
         'تمت الموافقة على تبريرك مع تطبيق خصم', 'Justification Approved With Deduction',
-        'تمت الموافقة على تبرير الحضور الخاص بك من قِبل الموارد البشرية، مع تطبيق خصم على الوقت',
-        'Your attendance justification has been approved by HR, with a time deduction applied',
+        fromLeave
+          ? `تمت الموافقة على تبرير الحضور الخاص بك من قِبل الموارد البشرية، مع خصم ${dto.leaveDays ?? 1} من رصيد إجازتك السنوية`
+          : 'تمت الموافقة على تبرير الحضور الخاص بك من قِبل الموارد البشرية، مع تطبيق خصم على الوقت',
+        fromLeave
+          ? `Your attendance justification has been approved by HR, with ${dto.leaveDays ?? 1} day(s) deducted from your annual leave`
+          : 'Your attendance justification has been approved by HR, with a time deduction applied',
         id,
       );
+      await this.issueWarningIfRequested(dto, justification, hrId);
       return this.findOne(id);
     } else {
       // HR رفضت → تطبيق الخصم أولاً ثم تحديث التبرير
@@ -482,6 +495,7 @@ export class AttendanceJustificationsService {
         'Your attendance justification was rejected by HR and a deduction will be applied',
         id,
       );
+      await this.issueWarningIfRequested(dto, justification, hrId);
       await this.recordRejectionAndMaybeAlert(justification.employeeId);
       return this.findOne(id);
     }
@@ -490,6 +504,150 @@ export class AttendanceJustificationsService {
   async processExpired() {
     // الرفض التلقائي معطَّل — لا يوجد في السياسة الحالية رفض بمهلة زمنية
     return { processedJustifications: 0, processedAlerts: 0, total: 0 };
+  }
+
+  /**
+   * رصيدُ الإجازة السنوية — تقرؤه الموارد البشرية قبل أن تختار الخصمَ منه.
+   * قراءةٌ محضة، وتُرجِع `null` إن لم يكن للموظف رصيدٌ لهذه السنة.
+   */
+  async getAnnualLeaveBalance(employeeId: string) {
+    const year = new Date().getFullYear();
+    const rows = await this.prisma.$queryRawUnsafe<Array<{
+      totalDays: number; usedDays: number; pendingDays: number;
+      carriedOverDays: number; adjustmentDays: number;
+    }>>(
+      `SELECT b."totalDays", b."usedDays", b."pendingDays", b."carriedOverDays", b."adjustmentDays"
+       FROM leaves.leave_balances b
+       JOIN leaves.leave_types t ON t.id = b."leaveTypeId"
+       WHERE b."employeeId" = $1 AND b.year = $2 AND t.code = 'ANNUAL'
+       LIMIT 1`,
+      employeeId, year,
+    ).catch(() => []);
+
+    if (!rows[0]) return { year, hasBalance: false, available: 0 };
+    const b = rows[0];
+    const available = Number(b.totalDays) + Number(b.carriedOverDays ?? 0)
+      + Number(b.adjustmentDays ?? 0) - Number(b.usedDays) - Number(b.pendingDays);
+    return {
+      year, hasBalance: true,
+      totalDays: Number(b.totalDays), usedDays: Number(b.usedDays),
+      pendingDays: Number(b.pendingDays), carriedOverDays: Number(b.carriedOverDays ?? 0),
+      available: Math.round(available * 100) / 100,
+    };
+  }
+
+  /**
+   * خصمُ يومٍ أو نصفِ يومٍ من الرصيد السنوي.
+   *
+   * 🔴 هذه الدالةُ وحدَها في هذا الملفّ تَكتب على أرصدة الإجازات. ولذلك:
+   * الرصيدُ يُقرَأ ويُفحَص ويُخصَم **في معاملةٍ واحدة**، والشرطُ على الصفِّ نفسِه
+   * عند التحديث — فطلبان متزامنان لا يُخرِجان الرصيدَ إلى السالب. والأثرُ يُكتَب
+   * في سجلِّ التدقيق قبل الخصم، فلا يُنقَص رصيدٌ لا أثرَ لنقصه.
+   */
+  private async deductFromAnnualLeave(
+    employeeId: string, days: number, justificationId: string, hrId: string,
+  ) {
+    const year = new Date().getFullYear();
+
+    await this.prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRawUnsafe<Array<{
+        id: string; totalDays: number; usedDays: number; pendingDays: number;
+        carriedOverDays: number; adjustmentDays: number;
+      }>>(
+        `SELECT b.id, b."totalDays", b."usedDays", b."pendingDays",
+                b."carriedOverDays", b."adjustmentDays"
+         FROM leaves.leave_balances b
+         JOIN leaves.leave_types t ON t.id = b."leaveTypeId"
+         WHERE b."employeeId" = $1 AND b.year = $2 AND t.code = 'ANNUAL'
+         LIMIT 1`,
+        employeeId, year,
+      );
+
+      const b = rows[0];
+      if (!b) {
+        throw new BadRequestException({
+          code: 'NO_LEAVE_BALANCE',
+          message: 'لا يوجد رصيد إجازات سنوية لهذا الموظف',
+        });
+      }
+
+      const available = Number(b.totalDays) + Number(b.carriedOverDays ?? 0)
+        + Number(b.adjustmentDays ?? 0) - Number(b.usedDays) - Number(b.pendingDays);
+      if (available < days) {
+        throw new BadRequestException({
+          code: 'INSUFFICIENT_LEAVE_BALANCE',
+          message: `لا يوجد رصيد كافٍ — المتاح ${Math.round(available * 100) / 100} يوم والمطلوب ${days}`,
+          details: [{ available: Math.round(available * 100) / 100, requested: days }],
+        });
+      }
+
+      // الأثرُ قبل الخصم. ولا `catch` عمداً: إن تعذَّر تسجيلُه لم يُخصَم شيء.
+      await tx.$executeRawUnsafe(
+        `INSERT INTO public.audit_logs
+           ("userId", username, action, resource, "resourceId", method, path, metadata, "createdAt")
+         VALUES ($1, NULL, 'ANNUAL_LEAVE_DEDUCTED', 'attendance_justification', $2,
+                 'PATCH', $3, $4::jsonb, NOW())`,
+        hrId, justificationId,
+        `/api/v1/attendance-justifications/${justificationId}/hr-review`,
+        JSON.stringify({
+          employeeId, year, deductedDays: days,
+          usedDaysBefore: Number(b.usedDays),
+          availableBefore: Math.round(available * 100) / 100,
+        }),
+      );
+
+      // الشرطُ على `usedDays` المقروءة: لو غيَّرها طلبٌ آخرُ بين القراءة والكتابة
+      // لم يُصِب التحديثُ صفّاً، فيُرفَض الطلب بدل أن يُكتَب فوق حسابٍ آخر.
+      const updated = await tx.$executeRawUnsafe(
+        `UPDATE leaves.leave_balances
+         SET "usedDays" = "usedDays" + $1,
+             "remainingDays" = GREATEST(0, "remainingDays" - $1),
+             "updatedAt" = NOW()
+         WHERE id = $2 AND "usedDays" = $3`,
+        days, b.id, Number(b.usedDays),
+      );
+      if (updated === 0) {
+        throw new BadRequestException({
+          code: 'LEAVE_BALANCE_CHANGED',
+          message: 'تغيّر رصيد الإجازات أثناء المعالجة — أعد المحاولة',
+        });
+      }
+    });
+  }
+
+  /**
+   * تسجيلُ إنذارٍ عند طلب الموارد البشرية، عبر خدمة users.
+   *
+   * ولا يُكرَّر منطقُ «كلِّ ثلاثةٍ حدثٌ في الإضبارة» هنا: هو في خدمة users وحدَها،
+   * فلا تَفترق قاعدةٌ عن قاعدة. وفشلُ الإنذار لا يُبطِل القرارَ على التبرير —
+   * القرارُ تمَّ وأُشعِر به الموظف، فلا يُعاد لأجل سطرٍ تابع.
+   */
+  private async issueWarningIfRequested(dto: any, justification: any, hrId: string) {
+    if (!dto?.issueWarning) return;
+    try {
+      const url = process.env.USERS_SERVICE_URL || 'http://users:4002';
+      await fetch(`${url}/api/v1/employee-warnings/internal/issue`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-token': process.env.INTERNAL_SERVICE_TOKEN || '',
+        },
+        body: JSON.stringify({
+          employeeId: justification.employeeId,
+          reason: (dto.warningReason ?? '').trim()
+            || 'إنذار مسجَّل مع قرار الموارد البشرية على تبرير حضور',
+          source: 'JUSTIFICATION',
+          // لا عمودَ تاريخٍ على التبرير — يُؤخَذ من التنبيه المرتبط به
+          // (`findOne` تُرجِعه بـ`include: { alert: true }`)
+          relatedDate: justification.alert?.date
+            ? new Date(justification.alert.date).toISOString().split('T')[0]
+            : undefined,
+          issuedBy: hrId,
+        }),
+      });
+    } catch (err: any) {
+      this.logger?.error?.(`issueWarning failed for ${justification.employeeId}: ${err?.message}`);
+    }
   }
 
   private async applyDeduction(justificationId: string, alertId: string) {

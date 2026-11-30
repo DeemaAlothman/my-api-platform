@@ -85,4 +85,12 @@ export class AttendanceJustificationsController {
   ) {
     return this.service.hrReview(id, hrId, dto);
   }
+
+  // رصيدُ الإجازة السنوية للموظف — تقرؤه الموارد البشرية قبل أن تختار الخصمَ منه.
+  // قراءةٌ محضة، بنفس صلاحية مراجعة التبريرات.
+  @Get('leave-balance/:employeeId')
+  @Permission('attendance.justifications.hr-review')
+  getLeaveBalance(@Param('employeeId') employeeId: string) {
+    return this.service.getAnnualLeaveBalance(employeeId);
+  }
 }
