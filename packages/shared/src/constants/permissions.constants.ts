@@ -283,6 +283,9 @@ export const PERMISSIONS = {
     // أرشيفي تتبعه المراسلات والملفات الورقية
     CASE_NUMBER_UPDATE: 'clinic.prosthetics.case.number.update',
   },
+  HR_WARNINGS: {
+    ISSUE: 'hr.warnings.issue', // تسجيل إنذار للموظف وإلغاؤه وعرض إنذاراته
+  },
   CLINIC_PHYSIO: {
     CASE_VIEW:         'clinic.physio.case.view',
     CASE_CREATE:       'clinic.physio.case.create',

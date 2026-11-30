@@ -912,6 +912,32 @@ model EmployeeRewardPenalty {
 
 // سجل/إضبارة الموظف: كل حدث وظيفي (نقل، تغيير قسم/منصب/مدير، تغيير راتب، ترقية).
 // جدول مستقل تماماً — لا علاقات FK على جدول الموظفين، يُقرأ عبر employeeId.
+// إنذارُ موظف. جدولٌ مستقلٌّ تماماً — لا مفاتيحَ أجنبيةً على جدول الموظفين،
+// يُقرَأ بـemployeeId كما في سائر جداول الإضبارة.
+//
+// ولا يُصفَّر العدّادُ أبداً: كلُّ إنذارٍ يبقى، والإجراءُ يَنزل عند كلِّ مضاعَفٍ
+// للثلاثة (الثالث والسادس والتاسع…). فلا عدّادَ يُمحى، ويبقى كلُّ شيءٍ
+// قابلاً للمراجعة بعد سنة — ولو أُلغي إنذارٌ خطأً صحَّ العدُّ من تلقائه.
+model EmployeeWarning {
+  id          String   @id @default(uuid())
+  employeeId  String
+  reason      String   @db.Text
+  // JUSTIFICATION (قرار على تبرير حضور) | ABSENCE (غياب بلا تبرير) | MANUAL
+  source      String
+  relatedDate DateTime? @db.Date
+  issuedBy    String?
+  // ACTIVE | CANCELLED — لا يُحذَف إنذارٌ أبداً، يُلغى فيَخرج من العدّ
+  status      String   @default("ACTIVE")
+  cancelledBy String?
+  cancelledAt DateTime?
+  cancelReason String? @db.Text
+  createdAt   DateTime @default(now())
+
+  @@index([employeeId])
+  @@index([employeeId, status])
+  @@map("employee_warnings")
+}
+
 model EmployeeHistoryEvent {
   id            String   @id @default(uuid())
   employeeId    String
