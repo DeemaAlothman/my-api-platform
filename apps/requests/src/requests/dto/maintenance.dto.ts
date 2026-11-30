@@ -67,3 +67,24 @@ export class MaintenanceDecisionDto {
   @IsString()
   notes?: string;
 }
+
+/** اللوجستيُّ يُدخِل الكلفتين عند الإنجاز — حقلان مستقلّان، كلاهما مطلوب. */
+export class MaintenanceCostsDto {
+  @IsNumber() @Min(0)
+  actualCost: number;
+
+  @IsNumber() @Min(0)
+  completionCost: number;
+
+  @IsOptional() @IsString()
+  notes?: string;
+}
+
+/** أمينُ الصندوق يُقفِل الطلبَ بمرفق. */
+export class MaintenanceCloseDto {
+  @IsString()
+  attachmentUrl: string;
+
+  @IsOptional() @IsString()
+  notes?: string;
+}

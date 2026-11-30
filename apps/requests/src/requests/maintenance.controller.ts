@@ -4,7 +4,7 @@ import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard } from '@shared';
 import { Permission } from '@shared';
 import { User } from '@shared/auth';
-import { CreateMaintenanceDto, LogisticsDecisionDto, MaintenanceDecisionDto } from './dto/maintenance.dto';
+import { CreateMaintenanceDto, LogisticsDecisionDto, MaintenanceDecisionDto, MaintenanceCostsDto, MaintenanceCloseDto } from './dto/maintenance.dto';
 
 @Controller('requests/maintenance')
 export class MaintenanceController {
@@ -70,6 +70,37 @@ export class MaintenanceController {
     return this.maintenance.executiveApprove(id, user.userId, false, dto?.notes);
   }
 
+  // ── مسار الصرف والإنجاز ────────────────────────────────────────
+
+  // أمين الصندوق الرئيسي: صرف المبلغ
+  @Permission('requests:cashbox-disburse')
+  @Post(':id/cashbox-disburse')
+  cashboxDisburse(@User() user: any, @Param('id') id: string, @Body() dto?: MaintenanceDecisionDto) {
+    return this.maintenance.cashboxDisburse(id, user.userId, dto?.notes);
+  }
+
+  // اللوجستي: تأكيد استلام المبلغ ← قيد التنفيذ
+  @Permission('requests:lo-approve')
+  @Post(':id/confirm-receipt')
+  confirmReceipt(@User() user: any, @Param('id') id: string) {
+    return this.maintenance.confirmReceipt(id, user.userId);
+  }
+
+  // اللوجستي: الكلفة الحقيقية وكلفة الإنجاز ← منجز
+  @Permission('requests:lo-approve')
+  @Post(':id/costs')
+  setCosts(@User() user: any, @Param('id') id: string, @Body() dto: MaintenanceCostsDto) {
+    return this.maintenance.setCosts(id, user.userId, dto);
+  }
+
+  // أمين الصندوق: رفع المرفق النهائي ← مكتملة
+  @Permission('requests:cashbox-disburse')
+  @Post(':id/cashbox-complete')
+  cashboxComplete(@User() user: any, @Param('id') id: string, @Body() dto: MaintenanceCloseDto) {
+    return this.maintenance.cashboxComplete(id, user.userId, dto);
+  }
+
+  // المسار القديم — يبقى للطلبات التي هي الآن في ASSIGNED
   // الموظف المكلَّف: تم التنفيذ
   @UseGuards(JwtAuthGuard)
   @Post(':id/complete')

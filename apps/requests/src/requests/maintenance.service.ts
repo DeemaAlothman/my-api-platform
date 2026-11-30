@@ -206,9 +206,9 @@ export class MaintenanceService {
       const details = { ...baseDetails, assignedAt: new Date().toISOString() };
       await this.prisma.request.update({
         where: { id },
-        data: { status: 'ASSIGNED' as any, targetEmployeeId: dto.assignedEmployeeId, details },
+        data: { status: 'PENDING_CASHBOX' as any, targetEmployeeId: dto.assignedEmployeeId, details },
       });
-      await this.addHistory(id, 'LOGISTICS_INTERNAL', 'PENDING_LOGISTICS', 'ASSIGNED', userId, dto.situationDescription);
+      await this.addHistory(id, 'LOGISTICS_INTERNAL', 'PENDING_LOGISTICS', 'PENDING_CASHBOX', userId, dto.situationDescription);
       await this.notifyEmployee(dto.assignedEmployeeId, id, 'مهمة صيانة جديدة', 'تم تكليفك بمهمة صيانة');
       return this.getMaintenance(id);
     }
@@ -222,9 +222,9 @@ export class MaintenanceService {
       const details = { ...baseDetails, executiveSkipped: true, assignedAt: new Date().toISOString() };
       await this.prisma.request.update({
         where: { id },
-        data: { status: 'ASSIGNED' as any, targetEmployeeId: dto.assignedEmployeeId, details },
+        data: { status: 'PENDING_CASHBOX' as any, targetEmployeeId: dto.assignedEmployeeId, details },
       });
-      await this.addHistory(id, 'LOGISTICS_EXTERNAL_AUTO', 'PENDING_LOGISTICS', 'ASSIGNED', userId, dto.situationDescription);
+      await this.addHistory(id, 'LOGISTICS_EXTERNAL_AUTO', 'PENDING_LOGISTICS', 'PENDING_CASHBOX', userId, dto.situationDescription);
       await this.notifyEmployee(dto.assignedEmployeeId, id, 'مهمة صيانة جديدة', 'تم تكليفك بمهمة صيانة');
       return this.getMaintenance(id);
     }
@@ -252,14 +252,128 @@ export class MaintenanceService {
     if (!approve) return this.doReject(req, userId, 'EXECUTIVE', notes);
 
     const details = { ...(req.details as any), executiveApprovedBy: userId, executiveApprovedAt: new Date().toISOString(), assignedAt: new Date().toISOString() };
-    await this.prisma.request.update({ where: { id }, data: { status: 'ASSIGNED' as any, details } });
-    await this.addHistory(id, 'EXECUTIVE_APPROVE', 'PENDING_EXECUTIVE', 'ASSIGNED', userId, notes);
+    await this.prisma.request.update({ where: { id }, data: { status: 'PENDING_CASHBOX' as any, details } });
+    await this.addHistory(id, 'EXECUTIVE_APPROVE', 'PENDING_EXECUTIVE', 'PENDING_CASHBOX', userId, notes);
     await this.notifyRole('requests:cfo-approve', id, 'موافقة المدير التنفيذي', 'وافق المدير التنفيذي على طلب صيانة (قطع/ورشة)');
     if (req.targetEmployeeId) await this.notifyEmployee(req.targetEmployeeId, id, 'مهمة صيانة جديدة', 'تم تكليفك بمهمة صيانة');
     return this.getMaintenance(id);
   }
 
   // 5) الموظف المكلَّف ينفّذ → DONE
+  // ── مسارُ الصرف والإنجاز ─────────────────────────────────────────────────
+  //
+  // بعد الموافقات: أمينُ الصندوق يَصرف ⇒ اللوجستيُّ يؤكِّد الاستلام ⇒ يُدخِل
+  // الكلفتين ⇒ أمينُ الصندوق يَرفع المرفقَ فيُقفَل الطلب.
+  //
+  // والموظفُ المكلَّف يَصله إشعارٌ فقط ولا يُقرُّ شيئاً، فلا خطوةَ له هنا.
+  //
+  // وكلُّ ما يُكتَب يذهب إلى `details` كما يفعل الملفُّ أصلاً مع
+  // `managerApprovedBy` و`assignedAt` وغيرِها — فلا عمودَ جديد ولا ترحيلَ بنية.
+
+  /** أمينُ الصندوق يَصرف المبلغ ⇒ ينتقل الطلبُ إلى انتظار تأكيد اللوجستي. */
+  async cashboxDisburse(id: string, userId: string, notes?: string) {
+    const req = await this.getMaintenance(id);
+    if (req.status !== 'PENDING_CASHBOX') {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR', message: 'الطلب ليس بانتظار الصرف', details: [],
+      });
+    }
+    const details = {
+      ...(req.details as any),
+      disbursedBy: userId,
+      disbursedAt: new Date().toISOString(),
+      ...(notes ? { disburseNotes: notes } : {}),
+    };
+    await this.prisma.request.update({
+      where: { id }, data: { status: 'PENDING_RECEIPT' as any, details },
+    });
+    await this.addHistory(id, 'CASHBOX_DISBURSE', 'PENDING_CASHBOX', 'PENDING_RECEIPT', userId, notes);
+    return this.getMaintenance(id);
+  }
+
+  /** اللوجستيُّ يؤكِّد استلامَ المبلغ ⇒ قيد التنفيذ، ويبقى الطلبُ عنده. */
+  async confirmReceipt(id: string, userId: string) {
+    const req = await this.getMaintenance(id);
+    if (req.status !== 'PENDING_RECEIPT') {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR', message: 'الطلب ليس بانتظار تأكيد الاستلام', details: [],
+      });
+    }
+    const details = {
+      ...(req.details as any),
+      receivedBy: userId,
+      receivedAt: new Date().toISOString(),
+    };
+    await this.prisma.request.update({
+      where: { id }, data: { status: 'IN_PROGRESS' as any, details },
+    });
+    await this.addHistory(id, 'LOGISTICS_RECEIVED', 'PENDING_RECEIPT', 'IN_PROGRESS', userId, 'تم استلام المبلغ');
+    return this.getMaintenance(id);
+  }
+
+  /**
+   * اللوجستيُّ يُدخِل الكلفةَ الحقيقية وكلفةَ الإنجاز ⇒ منجَز.
+   *
+   * الحقلان مستقلّان ولا يُفرَض على أحدِهما معنى: الكلفةُ التقديرية محفوظةٌ من
+   * خطوة اللوجستي الأولى، فتُقرَأ الثلاثةُ معاً وتَبين المقارنةُ من نفسها.
+   */
+  async setCosts(id: string, userId: string, dto: { actualCost: number; completionCost: number; notes?: string }) {
+    const req = await this.getMaintenance(id);
+    if (req.status !== 'IN_PROGRESS') {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR', message: 'الطلب ليس قيد التنفيذ', details: [],
+      });
+    }
+    const details = {
+      ...(req.details as any),
+      actualCost: dto.actualCost,
+      completionCost: dto.completionCost,
+      costsEnteredBy: userId,
+      costsEnteredAt: new Date().toISOString(),
+      ...(dto.notes ? { completionNotes: dto.notes } : {}),
+    };
+    await this.prisma.request.update({
+      where: { id }, data: { status: 'DONE' as any, details },
+    });
+    await this.addHistory(id, 'LOGISTICS_COSTS', 'IN_PROGRESS', 'DONE', userId, dto.notes);
+    await this.notifyEmployee(req.employeeId, id, 'تم تنفيذ طلب الصيانة', 'تم إنجاز طلب الصيانة الخاص بك');
+    return this.getMaintenance(id);
+  }
+
+  /** أمينُ الصندوق يَرفع المرفقَ النهائي ⇒ مكتملة. */
+  async cashboxComplete(id: string, userId: string, dto: { attachmentUrl: string; notes?: string }) {
+    const req = await this.getMaintenance(id);
+    if (req.status !== 'DONE') {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR', message: 'الطلب ليس منجزاً بعد', details: [],
+      });
+    }
+    const url = (dto.attachmentUrl ?? '').trim();
+    if (!url) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR', message: 'المرفق مطلوب لإقفال الطلب', details: [{ field: 'attachmentUrl' }],
+      });
+    }
+    const details = {
+      ...(req.details as any),
+      cashboxAttachmentUrl: url,
+      closedBy: userId,
+      closedAt: new Date().toISOString(),
+      ...(dto.notes ? { closeNotes: dto.notes } : {}),
+    };
+    await this.prisma.request.update({
+      where: { id }, data: { status: 'COMPLETED' as any, details },
+    });
+    await this.addHistory(id, 'CASHBOX_COMPLETE', 'DONE', 'COMPLETED', userId, dto.notes);
+    return this.getMaintenance(id);
+  }
+
+  /**
+   * الإنجازُ بيدِ الموظف المكلَّف — المسارُ القديم.
+   *
+   * يبقى عاملاً للطلبات التي هي الآن في `ASSIGNED`، وهي حالةٌ لم تَعد تُبلَغ منذ
+   * هذا التعديل. إزالتُه كانت ستُعلِّق كلَّ طلبٍ جارٍ بلا مخرج.
+   */
   async complete(id: string, userId: string) {
     const req = await this.getMaintenance(id);
     if (req.status !== 'ASSIGNED') {

@@ -36,7 +36,12 @@ enum RequestStatus {
   PENDING_LOGISTICS
   PENDING_EXECUTIVE
   ASSIGNED
-  DONE
+  // مسارُ الصيانة بعد الموافقات: صرفٌ ثم استلامٌ ثم تنفيذٌ ثم إقفال
+  PENDING_CASHBOX   // بانتظار صرف أمين الصندوق
+  PENDING_RECEIPT   // صُرِف المبلغ، بانتظار تأكيد اللوجستي استلامَه
+  IN_PROGRESS       // استلم اللوجستي المبلغ — قيد التنفيذ
+  DONE              // أُنجِز وأُدخِلت الكلفتان
+  COMPLETED         // رفع أمين الصندوق المرفق — مكتملة
 }
 
 enum ApprovalStatus {
