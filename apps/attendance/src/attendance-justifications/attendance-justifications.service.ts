@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateAttendanceJustificationDto } from './dto/create-attendance-justification.dto';
 import { ManagerReviewDto } from './dto/manager-review.dto';
@@ -6,6 +6,8 @@ import { HrReviewDto } from './dto/hr-review.dto';
 
 @Injectable()
 export class AttendanceJustificationsService {
+  private readonly logger = new Logger(AttendanceJustificationsService.name);
+
   constructor(private prisma: PrismaService) {}
 
   private async getEmployeeNames(employeeIds: string[]) {
@@ -646,7 +648,7 @@ export class AttendanceJustificationsService {
         }),
       });
     } catch (err: any) {
-      this.logger?.error?.(`issueWarning failed for ${justification.employeeId}: ${err?.message}`);
+      this.logger.error(`issueWarning failed for ${justification.employeeId}: ${err?.message}`);
     }
   }
 
