@@ -481,6 +481,22 @@ export class ApprovalService {
       maintenanceOrConditions.push(`r.status::text = 'PENDING_EXECUTIVE'`);
     }
 
+    // خطواتُ الصرف والإنجاز: تَنتظر صاحبَها كما تَنتظره خطواتُ الاعتماد، فتَظهر
+    // في الصفحة نفسِها بدل أن تُجلَب باستعلاماتٍ منفصلة.
+    const hasCashbox = await this.resolver.hasPermission(userId, 'requests:cashbox-disburse');
+    if (hasCashbox) {
+      maintenanceOrConditions.push(`r.status::text = 'PENDING_CASHBOX'`);
+      // `DONE` تَنتظر الإقفالَ بمرفقٍ — لكنْ في المسار الجديد وحدَه. وطلباتُ
+      // المسار القديم (أنهاها الموظفُ المكلَّف من `ASSIGNED`) بلغت `DONE` ولا
+      // إقفالَ لها، وتُميَّز بأن `costsEnteredAt` لم يُكتَب فيها قطّ.
+      maintenanceOrConditions.push(
+        `(r.status::text = 'DONE' AND r.details ? 'costsEnteredAt')`,
+      );
+    }
+    if (hasLoApprove) {
+      maintenanceOrConditions.push(`r.status::text IN ('PENDING_RECEIPT', 'IN_PROGRESS')`);
+    }
+
     let maintenanceItems: any[] = [];
     if (maintenanceOrConditions.length > 0) {
       maintenanceItems = await this.prisma.$queryRawUnsafe<any[]>(

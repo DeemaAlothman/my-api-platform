@@ -74,20 +74,42 @@ export class MaintenanceService {
     return Number(c[0]?.count ?? 0) > 0;
   }
 
-  private async insertNotif(userId: string, requestId: string, titleAr: string, messageAr: string) {
+  /**
+   * إشعارُ خطوةٍ من مسار الصيانة.
+   *
+   * نوعُ الإشعار في العمود يبقى `GENERAL`: تمييزُ الخطوات يُحمَل في
+   * `data.type` بطلب فريق الواجهة، فلا يُمَسّ تعدادُ أنواع الإشعارات ولا
+   * يحتاج ترحيلاً كلَّما أُضيفت خطوة.
+   *
+   * و`data.link` وجهةُ الضغط على الإشعار: صفحةُ «بانتظار موافقتك» لأصحاب
+   * الخطوات، وصفحةُ الطلب نفسِه لمقدِّمه.
+   */
+  private async insertNotif(
+    userId: string, requestId: string, titleAr: string, messageAr: string,
+    dataType?: string, link?: string,
+  ) {
     await this.prisma.$queryRawUnsafe(
       `INSERT INTO users.notifications (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", data, "createdAt")
        VALUES (gen_random_uuid()::text, $1, 'GENERAL'::"users"."NotificationType", $2, $2, $3, $3, $4::jsonb, NOW())`,
-      userId, titleAr, messageAr, JSON.stringify({ requestId, requestType: 'MAINTENANCE' }),
+      userId, titleAr, messageAr,
+      JSON.stringify({
+        requestId,
+        requestType: 'MAINTENANCE',
+        ...(dataType ? { type: dataType } : {}),
+        ...(link ? { link } : {}),
+      }),
     ).catch(() => { /* الإشعار لا يكسر العملية */ });
   }
 
-  private async notifyEmployee(employeeId: string, requestId: string, titleAr: string, messageAr: string) {
+  /** وجهةُ أصحاب الخطوات — صفحةُ «بانتظار موافقتك». */
+  private static readonly STEP_LINK = '/requests/pending-manager';
+
+  private async notifyEmployee(employeeId: string, requestId: string, titleAr: string, messageAr: string, dataType?: string, link?: string) {
     const rows = await this.prisma.$queryRaw<Array<{ userId: string | null }>>`
       SELECT "userId" FROM users.employees WHERE id = ${employeeId} AND "userId" IS NOT NULL AND "deletedAt" IS NULL LIMIT 1
     `;
     const userId = rows[0]?.userId;
-    if (userId) await this.insertNotif(userId, requestId, titleAr, messageAr);
+    if (userId) await this.insertNotif(userId, requestId, titleAr, messageAr, dataType, link);
   }
 
   private async notifyManagerOf(employeeId: string, requestId: string, titleAr: string, messageAr: string) {
@@ -98,7 +120,7 @@ export class MaintenanceService {
     if (managerId) await this.notifyEmployee(managerId, requestId, titleAr, messageAr);
   }
 
-  private async notifyRole(permissionName: string, requestId: string, titleAr: string, messageAr: string, excludeUserId?: string) {
+  private async notifyRole(permissionName: string, requestId: string, titleAr: string, messageAr: string, excludeUserId?: string, dataType?: string, link?: string) {
     const rows = await this.prisma.$queryRaw<Array<{ userId: string }>>`
       SELECT DISTINCT u.id AS "userId"
       FROM users.users u
@@ -109,7 +131,7 @@ export class MaintenanceService {
     `;
     for (const r of rows) {
       if (excludeUserId && r.userId === excludeUserId) continue;
-      await this.insertNotif(r.userId, requestId, titleAr, messageAr);
+      await this.insertNotif(r.userId, requestId, titleAr, messageAr, dataType, link);
     }
   }
 
@@ -209,6 +231,9 @@ export class MaintenanceService {
         data: { status: 'PENDING_CASHBOX' as any, targetEmployeeId: dto.assignedEmployeeId, details },
       });
       await this.addHistory(id, 'LOGISTICS_INTERNAL', 'PENDING_LOGISTICS', 'PENDING_CASHBOX', userId, dto.situationDescription);
+    await this.notifyRole('requests:cashbox-disburse', id,
+      'طلب صيانة بانتظار الصرف', `طلب صيانة ${req.requestNumber} بانتظار صرف المبلغ`,
+      undefined, 'MAINTENANCE_PENDING_CASHBOX', MaintenanceService.STEP_LINK);
       await this.notifyEmployee(dto.assignedEmployeeId, id, 'مهمة صيانة جديدة', 'تم تكليفك بمهمة صيانة');
       return this.getMaintenance(id);
     }
@@ -225,6 +250,9 @@ export class MaintenanceService {
         data: { status: 'PENDING_CASHBOX' as any, targetEmployeeId: dto.assignedEmployeeId, details },
       });
       await this.addHistory(id, 'LOGISTICS_EXTERNAL_AUTO', 'PENDING_LOGISTICS', 'PENDING_CASHBOX', userId, dto.situationDescription);
+    await this.notifyRole('requests:cashbox-disburse', id,
+      'طلب صيانة بانتظار الصرف', `طلب صيانة ${req.requestNumber} بانتظار صرف المبلغ`,
+      undefined, 'MAINTENANCE_PENDING_CASHBOX', MaintenanceService.STEP_LINK);
       await this.notifyEmployee(dto.assignedEmployeeId, id, 'مهمة صيانة جديدة', 'تم تكليفك بمهمة صيانة');
       return this.getMaintenance(id);
     }
@@ -254,6 +282,9 @@ export class MaintenanceService {
     const details = { ...(req.details as any), executiveApprovedBy: userId, executiveApprovedAt: new Date().toISOString(), assignedAt: new Date().toISOString() };
     await this.prisma.request.update({ where: { id }, data: { status: 'PENDING_CASHBOX' as any, details } });
     await this.addHistory(id, 'EXECUTIVE_APPROVE', 'PENDING_EXECUTIVE', 'PENDING_CASHBOX', userId, notes);
+    await this.notifyRole('requests:cashbox-disburse', id,
+      'طلب صيانة بانتظار الصرف', `طلب صيانة ${req.requestNumber} بانتظار صرف المبلغ`,
+      undefined, 'MAINTENANCE_PENDING_CASHBOX', MaintenanceService.STEP_LINK);
     await this.notifyRole('requests:cfo-approve', id, 'موافقة المدير التنفيذي', 'وافق المدير التنفيذي على طلب صيانة (قطع/ورشة)');
     if (req.targetEmployeeId) await this.notifyEmployee(req.targetEmployeeId, id, 'مهمة صيانة جديدة', 'تم تكليفك بمهمة صيانة');
     return this.getMaintenance(id);
@@ -288,6 +319,9 @@ export class MaintenanceService {
       where: { id }, data: { status: 'PENDING_RECEIPT' as any, details },
     });
     await this.addHistory(id, 'CASHBOX_DISBURSE', 'PENDING_CASHBOX', 'PENDING_RECEIPT', userId, notes);
+    await this.notifyRole('requests:lo-approve', id,
+      'صُرف مبلغ طلب صيانة', `صُرف مبلغ طلب الصيانة ${req.requestNumber} — أكّد استلامه`,
+      undefined, 'MAINTENANCE_PENDING_RECEIPT', MaintenanceService.STEP_LINK);
     return this.getMaintenance(id);
   }
 
@@ -336,6 +370,9 @@ export class MaintenanceService {
       where: { id }, data: { status: 'DONE' as any, details },
     });
     await this.addHistory(id, 'LOGISTICS_COSTS', 'IN_PROGRESS', 'DONE', userId, dto.notes);
+    await this.notifyRole('requests:cashbox-disburse', id,
+      'طلب صيانة منجز', `طلب الصيانة ${req.requestNumber} منجز — بانتظار الإقفال بمرفق`,
+      undefined, 'MAINTENANCE_PENDING_CLOSE', MaintenanceService.STEP_LINK);
     await this.notifyEmployee(req.employeeId, id, 'تم تنفيذ طلب الصيانة', 'تم إنجاز طلب الصيانة الخاص بك');
     return this.getMaintenance(id);
   }
@@ -365,6 +402,9 @@ export class MaintenanceService {
       where: { id }, data: { status: 'COMPLETED' as any, details },
     });
     await this.addHistory(id, 'CASHBOX_COMPLETE', 'DONE', 'COMPLETED', userId, dto.notes);
+    await this.notifyEmployee(req.employeeId, id,
+      'اكتمل طلب الصيانة', `تم إنجاز وإقفال طلب الصيانة ${req.requestNumber}`,
+      'MAINTENANCE_COMPLETED', `/requests/${id}`);
     return this.getMaintenance(id);
   }
 

@@ -15,6 +15,13 @@ export enum RequestStatus {
   APPROVED = 'APPROVED',
   REJECTED = 'REJECTED',
   CANCELLED = 'CANCELLED',
+  // مسارُ الصيانة بعد الموافقات. يُعرَّف هنا كذلك لأن هذا التعدادَ نسخةٌ
+  // مستقلّةٌ عن تعداد قاعدة البيانات، فإضافةُ قيمةٍ هناك لا تَبلغه — وكان
+  // فلترُ  يَرفض الحالاتِ الجديدةَ بـ400 لهذا السبب.
+  PENDING_CASHBOX = 'PENDING_CASHBOX',
+  PENDING_RECEIPT = 'PENDING_RECEIPT',
+  IN_PROGRESS = 'IN_PROGRESS',
+  COMPLETED = 'COMPLETED',
 }
 
 export class ListRequestsQueryDto {
