@@ -14,8 +14,11 @@ COPY apps/patient-app ./apps/patient-app
 COPY tsconfig*.json ./
 
 WORKDIR /app/apps/patient-app
-RUN npm run build
+# يُولَّد عميلُ Prisma قبل البناء لا بعدَه: البناءُ على عميلٍ غيرِ مولَّد يَرفض
+# وسائطَ الأنواع على `$queryRawUnsafe` بـTS2347، ولا يَظهر ذلك محلياً لأن العميلَ
+# مولَّدٌ في مساحة العمل — فيُفاجئ عند بناء الصورة وحدَه.
 RUN DATABASE_URL="postgresql://dummy:dummy@localhost:5432/dummy" npx prisma generate
+RUN npm run build
 
 # Production stage
 FROM node:20-alpine AS production

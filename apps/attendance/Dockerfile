@@ -22,12 +22,18 @@ COPY packages ./packages
 COPY apps/attendance ./apps/attendance
 COPY tsconfig*.json ./
 
-# Build the attendance service
 WORKDIR /app/apps/attendance
-RUN npm run build
 
-# Generate Prisma Client (with dummy DATABASE_URL for build time)
+# يُولَّد عميلُ Prisma **قبل** البناء لا بعدَه.
+#
+# كان بعدَه، فيَبني TypeScript على `PrismaClient` غيرِ مولَّد: تُقرَأ
+# `$queryRawUnsafe` دالةً بلا أنواع، فيَرفض وسائطَ الأنواع عليها بـTS2347
+# «Untyped function calls may not accept type arguments». ولا يَظهر ذلك محلياً
+# لأن العميلَ مولَّدٌ في مساحة العمل، فيُفاجئ عند بناء الصورة وحدَه.
+#
+# وهو عينُ ترتيب `clinic-inventory` وغيرِها من الخدمات التي تَبني بلا هذا الفخّ.
 RUN DATABASE_URL="postgresql://dummy:dummy@localhost:5432/dummy" npx prisma generate
+RUN npm run build
 
 # Production stage
 FROM node:20-alpine AS production
