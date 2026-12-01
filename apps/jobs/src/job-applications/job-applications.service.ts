@@ -334,7 +334,15 @@ export class JobApplicationsService {
           `الطلب المقدَّم من ${name} بانتظار قرارك` +
             (data.offeredJobTitle ? ` — المسمّى: ${data.offeredJobTitle}` : '') +
             (data.offeredSalary ? `، الراتب: ${data.offeredSalary}` : ''),
-          { jobApplicationId: id, status: 'PENDING_CEO_APPROVAL' },
+          {
+            jobApplicationId: id,
+            // المفتاحُ الذي تَقرؤه الواجهةُ لفتح الطلب. كان الحقلُ يُرسَل
+            // باسم jobApplicationId وحدَه، فلا تَجده الواجهةُ ولا تَنتقل الضغطة.
+            applicationId: id,
+            status: 'PENDING_CEO_APPROVAL',
+            type: 'JOB_APPLICATION_PENDING_CEO',
+            link: `/job-applications/${id}`,
+          },
         );
       }
 
@@ -369,7 +377,15 @@ export class JobApplicationsService {
         await this.hrUserIds(),
         'تمت الموافقة على التوظيف',
         `وافق المدير التنفيذي على توظيف ${app?.fullName ?? 'المتقدّم'}`,
-        { jobApplicationId: id, status: 'HIRED' },
+        {
+            jobApplicationId: id,
+            // المفتاحُ الذي تَقرؤه الواجهةُ لفتح الطلب. كان الحقلُ يُرسَل
+            // باسم jobApplicationId وحدَه، فلا تَجده الواجهةُ ولا تَنتقل الضغطة.
+            applicationId: id,
+            status: 'HIRED',
+            type: 'JOB_APPLICATION_HIRED',
+            link: `/job-applications/${id}`,
+          },
       );
 
       return response.data;
@@ -406,7 +422,15 @@ export class JobApplicationsService {
         await this.hrUserIds(),
         'أعاد المدير التنفيذي طلب توظيف',
         `أعاد المدير التنفيذي طلب ${app?.fullName ?? 'المتقدّم'} — ${dto.ceoNote}`,
-        { jobApplicationId: id, status: 'RETURNED_TO_HR' },
+        {
+            jobApplicationId: id,
+            // المفتاحُ الذي تَقرؤه الواجهةُ لفتح الطلب. كان الحقلُ يُرسَل
+            // باسم jobApplicationId وحدَه، فلا تَجده الواجهةُ ولا تَنتقل الضغطة.
+            applicationId: id,
+            status: 'RETURNED_TO_HR',
+            type: 'JOB_APPLICATION_RETURNED_TO_HR',
+            link: `/job-applications/${id}`,
+          },
       );
 
       return response.data;
