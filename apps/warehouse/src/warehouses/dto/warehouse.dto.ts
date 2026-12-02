@@ -7,7 +7,8 @@ export enum WarehouseTypeEnum {
 }
 
 export class CreateWarehouseDto {
-  @IsString() @IsNotEmpty() code: string;
+  /** اختياري: إن لم يُرسَل (أو أُرسِل فارغاً) وُلِّد تلقائياً على نسق `VTX-WH-000001`. */
+  @IsOptional() @IsString() code?: string;
   @IsString() @IsNotEmpty() name: string;
   @IsOptional() @IsEnum(WarehouseTypeEnum) type?: WarehouseTypeEnum;
   @IsOptional() @IsString() location?: string;

@@ -361,6 +361,7 @@ export const PERMISSIONS = {
     WAREHOUSES_READ:   'warehouse.warehouses.read',
     WAREHOUSES_CREATE: 'warehouse.warehouses.create',
     WAREHOUSES_UPDATE: 'warehouse.warehouses.update',
+    WAREHOUSES_DELETE: 'warehouse.warehouses.delete',
     ITEMS_READ:        'warehouse.items.read',
     ITEMS_CREATE:      'warehouse.items.create',
     ITEMS_UPDATE:      'warehouse.items.update',
