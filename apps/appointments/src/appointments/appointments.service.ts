@@ -70,6 +70,53 @@ function resolveServiceTypeAr(
 // توقيت العيادة — Asia/Damascus ثابت بدون توقيت صيفي حالياً (قابل للتهيئة لو تغيّر لاحقاً)
 const CLINIC_TZ_OFFSET_HOURS = parseInt(process.env.CLINIC_TZ_OFFSET_HOURS || '3', 10);
 
+// منطقةُ العيادة الزمنية بالاسم. الاسمُ يحمل معه تاريخَ إزاحاته كلِّها، فلا يَنزح الحسابُ
+// ساعةً لو تبدّلت الإزاحةُ يوماً — بخلاف رقمٍ ثابتٍ يبقى على حاله بعد أن يتغيّر الواقع.
+const CLINIC_TZ = process.env.CLINIC_TZ || 'Asia/Damascus';
+
+/** "HH:MM" ⟵ دقائقُ من منتصف الليل، وبالعكس. */
+function parseHhmm(value: string, fallbackMinutes: number): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(value?.trim() ?? '');
+  if (!m) return fallbackMinutes;
+  const h = parseInt(m[1], 10);
+  const min = parseInt(m[2], 10);
+  if (!Number.isFinite(h) || !Number.isFinite(min) || h > 23 || min > 59) return fallbackMinutes;
+  return h * 60 + min;
+}
+function hhmm(minutes: number): string {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+// ساعاتُ دوام العيادة بالتوقيت المحلّي. تبدّلت من 10:00–18:00 إلى 09:00–17:00 في
+// 15 تشرين الثاني 2026 ولم يَلحَق بها هذا الملفُّ، فكان موعدُ التاسعة والربع يُرفَض.
+const CLINIC_WORK_START_MIN = parseHhmm(process.env.CLINIC_WORK_START || '', 9 * 60);
+const CLINIC_WORK_END_MIN   = parseHhmm(process.env.CLINIC_WORK_END   || '', 17 * 60);
+
+// الموعدُ المفتوح النهاية يحجز هذا القدرَ ريثما تُحدَّد نهايتُه
+const OPEN_ENDED_HOLD_MINUTES = 15;
+
+/**
+ * الساعةُ الحائطية لِلحظةٍ زمنيةٍ كما يراها مَن في منطقة العيادة: اليومُ التقويمي
+ * ودقائقُه من منتصف الليل. `hourCycle: 'h23'` لا `hour12: false`، لأن الثانيةَ
+ * تُخرِج "24" لمنتصف الليل في بعض البيئات فيُحسَب يومٌ تالٍ خطأً.
+ */
+function clinicWallClock(d: Date): { dayKey: string; minutes: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: CLINIC_TZ,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(d);
+
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+
+  return {
+    dayKey: `${get('year')}-${get('month')}-${get('day')}`,
+    minutes: parseInt(get('hour'), 10) * 60 + parseInt(get('minute'), 10),
+  };
+}
+
 // حدود يوم تقويمي كامل بتوقيت العيادة لـ"YYYY-MM-DD"، معبّرة كـ UTC instants
 // مثال: '2026-10-22' → من 2026-10-21T21:00:00Z لـ 2026-10-22T21:00:00Z
 function clinicDayRange(dateStr: string): { start: Date; end: Date } {
@@ -484,26 +531,41 @@ export class AppointmentsService implements OnModuleInit {
     });
   }
 
-  // يرفض أي موعد بداية أو نهاية تبعه برّا ساعات الدوام (10:00–18:00 بتوقيت العيادة)، أو بيمتد ليوم تقويمي تاني
-  private assertWithinWorkingHours(startTime: Date, endTime: Date) {
-    const shift = (d: Date) => new Date(d.getTime() + CLINIC_TZ_OFFSET_HOURS * 60 * 60 * 1000);
-    const s = shift(startTime);
-    const e = shift(endTime);
-    const dayKey = (d: Date) => d.toISOString().slice(0, 10);
-    const minutesOfDay = (d: Date) => d.getUTCHours() * 60 + d.getUTCMinutes();
+  /**
+   * يرفض أي موعدٍ بدايتُه أو نهايتُه خارجَ ساعات دوام العيادة، أو يمتدُّ إلى يومٍ تقويميٍّ آخر.
+   *
+   * الساعاتُ تُقاس على **الساعة الحائطية في منطقة العيادة الزمنية**، لا بإزاحةِ ساعاتٍ
+   * ثابتةٍ عن UTC: `Intl` يقرأ التاريخَ والساعةَ كما يراهما مَن في دمشق، فلو تبدّلت
+   * الإزاحةُ يوماً (توقيتٌ صيفيٌّ أو قرارٌ رسمي) لم ينزح الفحصُ ساعةً كما كان يحدث.
+   *
+   * وقراءةُ الساعة المحلّية من لحظةٍ زمنيةٍ اتجاهٌ دقيقٌ لا لَبسَ فيه — بخلاف بناءِ لحظةٍ
+   * زمنيةٍ من ساعةٍ محلّية، وهو ما لا يحتاجه هذا الفحص.
+   */
+  private assertWithinWorkingHours(startTime: Date, endTime: Date, isOpenEnded = false) {
+    const s = clinicWallClock(startTime);
+    const e = clinicWallClock(endTime);
 
-    const WORK_START = 10 * 60;
-    const WORK_END = 18 * 60;
+    // الموعدُ المفتوح يحجز ربعَ ساعة، فآخرُ بدايةٍ ممكنةٍ له هي نهايةُ الدوام ناقصَ ذلك.
+    // ويُفحَص على حدةٍ ليقولَ للمستخدم السببَ صراحةً بدل رسالةٍ عامّةٍ تُحيّره.
+    if (isOpenEnded) {
+      const latestStart = CLINIC_WORK_END_MIN - OPEN_ENDED_HOLD_MINUTES;
+      if (s.minutes < CLINIC_WORK_START_MIN || s.minutes > latestStart) {
+        throw new BadRequestException({
+          code: 'OUTSIDE_WORKING_HOURS',
+          message: `الموعد المفتوح يحجز ${OPEN_ENDED_HOLD_MINUTES} دقيقة، فيجب أن يبدأ بين ${hhmm(CLINIC_WORK_START_MIN)} و${hhmm(latestStart)} (ساعات الدوام ${hhmm(CLINIC_WORK_START_MIN)} – ${hhmm(CLINIC_WORK_END_MIN)})`,
+        });
+      }
+    }
 
     const outside =
-      dayKey(s) !== dayKey(e) ||
-      minutesOfDay(s) < WORK_START || minutesOfDay(s) > WORK_END ||
-      minutesOfDay(e) < WORK_START || minutesOfDay(e) > WORK_END;
+      s.dayKey !== e.dayKey ||
+      s.minutes < CLINIC_WORK_START_MIN || s.minutes > CLINIC_WORK_END_MIN ||
+      e.minutes < CLINIC_WORK_START_MIN || e.minutes > CLINIC_WORK_END_MIN;
 
     if (outside) {
       throw new BadRequestException({
         code: 'OUTSIDE_WORKING_HOURS',
-        message: 'الموعد خارج ساعات الدوام (10:00 – 18:00)',
+        message: `الموعد خارج ساعات الدوام (${hhmm(CLINIC_WORK_START_MIN)} – ${hhmm(CLINIC_WORK_END_MIN)})`,
       });
     }
   }
@@ -539,11 +601,11 @@ export class AppointmentsService implements OnModuleInit {
 
     const startTime = new Date(dto.startTime);
     const endTime = dto.isOpenEnded
-      ? new Date(startTime.getTime() + 15 * 60 * 1000)
+      ? new Date(startTime.getTime() + OPEN_ENDED_HOLD_MINUTES * 60 * 1000)
       : new Date(dto.endTime!);
 
     if (!dto.isOpenEnded && endTime <= startTime) throw new BadRequestException('endTime must be after startTime');
-    this.assertWithinWorkingHours(startTime, endTime);
+    this.assertWithinWorkingHours(startTime, endTime, !!dto.isOpenEnded);
 
     const conflict = await this.checkConflict(dto.practitionerId, startTime, endTime, undefined, dto.therapistIds, dto.physiotherapistId);
     if (conflict) throw await this.buildConflictError(conflict as any);
@@ -1086,9 +1148,9 @@ export class AppointmentsService implements OnModuleInit {
     if (userId) await this.assertCanModify(appt as any, userId);
     const startTime = new Date(dto.startTime);
     const endTime = dto.isOpenEnded
-      ? new Date(startTime.getTime() + 15 * 60 * 1000)
+      ? new Date(startTime.getTime() + OPEN_ENDED_HOLD_MINUTES * 60 * 1000)
       : new Date(dto.endTime!);
-    this.assertWithinWorkingHours(startTime, endTime);
+    this.assertWithinWorkingHours(startTime, endTime, !!dto.isOpenEnded);
     const conflict = await this.checkConflict(appt.practitionerId, startTime, endTime, id, (appt as any).therapistIds, (appt as any).physiotherapistId);
     if (conflict) throw await this.buildConflictError(conflict as any);
     if (appt.patientId) {
