@@ -1,7 +1,7 @@
 import { IsString, IsNotEmpty, IsOptional, IsEnum, IsInt, Min, Max, ValidateIf } from 'class-validator';
 import { Type } from 'class-transformer';
 
-export enum SurveyDepartmentEnum { PROSTHETICS = 'PROSTHETICS', PODIATRY = 'PODIATRY', PHYSIO = 'PHYSIO' }
+export enum SurveyDepartmentEnum { PROSTHETICS = 'PROSTHETICS', PODIATRY = 'PODIATRY', PHYSIO = 'PHYSIO', ORTHOTICS = 'ORTHOTICS' }
 export enum GenderEnum { MALE = 'MALE', FEMALE = 'FEMALE' }
 export enum SurveyAgeGroupEnum {
   UNDER_18 = 'UNDER_18', FROM_18_25 = 'FROM_18_25', FROM_26_30 = 'FROM_26_30',

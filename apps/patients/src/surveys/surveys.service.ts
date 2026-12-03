@@ -55,6 +55,19 @@ export class SurveysService {
         return { caseId: c.id, practitionerIds: [...new Set(c.practitionerIds ?? [])] };
       }
 
+      if (department === 'ORTHOTICS') {
+        const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string; practitionerIds: string[] }>>(
+          `SELECT id, "practitionerIds"
+           FROM clinic_orthotics.orthotics_receptions
+           WHERE "patientId" = $1 AND "deletedAt" IS NULL
+           ORDER BY "createdAt" DESC LIMIT 1`,
+          patientId,
+        );
+        const c = rows[0];
+        if (!c) return { caseId: null, practitionerIds: [] };
+        return { caseId: c.id, practitionerIds: [...new Set(c.practitionerIds ?? [])] };
+      }
+
       return { caseId: null, practitionerIds: [] };
     } catch {
       // فشل الاستعلام العابر للخدمة لا يوقف حفظ الاستبيان — يُحفظ بدون ربط بدل ما يفشل كامل
@@ -290,70 +303,167 @@ export class SurveysService {
     return { items: itemsWithScore, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
   }
 
-  // مرضى بحاجة متابعة لطلب تقييم: الأطراف الصناعية (تم التسليم من 7 أيام أو أكتر) +
-  // فيتافوت (فُحص وحُدِّد الضبان بس لسا ما انركّب، من 7 أيام أو أكتر) — وما تقيّموا بعد
-  async getPendingFollowUps() {
-    const prostheticsRows = await this.prisma.$queryRawUnsafe<Array<{ caseId: string; patientId: string; deliveredAt: Date }>>(
+  // ── متابعة الاستبيانات ────────────────────────────────────────────────────
+  // حالة تحتاج استبيان رضا بعد 24 ساعة من حدثها، بالأقسام الأربعة:
+  //   الأطراف: التسليم · فيتافوت: تحديد «ركّب» أو «لم يركّب» · الفيزيائي: التخريج
+  //   المقومات: التسليم
+  // وتخرج من القائمة إذا وُجد للمريض استبيان من نفس القسم مربوط بالحالة نفسها،
+  // أو أُنشئ بعد الحدث.
+  static readonly SURVEY_DELAY_HOURS = 24;
+
+  // delayHours: 24 لقائمة التقييمات وإشعار المشرفة، و0 لإشعار مندوبة المبيعات فور الحدث
+  async collectDueSurveys(delayHours = SurveysService.SURVEY_DELAY_HOURS): Promise<{
+    prosthetics: Array<{ refId: string; patientId: string; eventAt: Date }>;
+    podiatry: Array<{
+      refId: string; patientId: string; eventAt: Date;
+      sessionId: string; sessionDate: Date; installStatus: 'INSTALLED' | 'NOT_INSTALLED';
+    }>;
+    physio: Array<{ refId: string; patientId: string; eventAt: Date }>;
+    orthotics: Array<{ refId: string; patientId: string; eventAt: Date }>;
+  }> {
+    const cutoff = Date.now() - delayHours * 3600_000;
+
+    const prostheticsRows = await this.prisma.$queryRawUnsafe<Array<{ refId: string; patientId: string; eventAt: Date }>>(
       `WITH last_delivered AS (
          SELECT DISTINCT ON (csh."caseId") csh."caseId", csh."changedAt" AS "deliveredAt"
          FROM clinic_prosthetics.case_stage_history csh
          WHERE csh."toStatus" = 'DELIVERED'
          ORDER BY csh."caseId", csh."changedAt" DESC
        )
-       SELECT pc.id AS "caseId", pc."patientId", ld."deliveredAt"
+       SELECT pc.id AS "refId", pc."patientId", ld."deliveredAt" AS "eventAt"
        FROM clinic_prosthetics.prosthetics_cases pc
        JOIN last_delivered ld ON ld."caseId" = pc.id
-       WHERE pc.status = 'DELIVERED'
-         AND pc."deletedAt" IS NULL
-         AND ld."deliveredAt" <= NOW() - INTERVAL '7 days'`,
-    );
+       WHERE pc.status = 'DELIVERED' AND pc."deletedAt" IS NULL`,
+    ).catch(() => []);
 
-    const podiatryRows = await this.prisma.$queryRawUnsafe<Array<{ receptionId: string; patientId: string; sessionDate: Date }>>(
-      `SELECT DISTINCT ON (s."receptionId") s."receptionId" AS "receptionId", r."patientId", s."createdAt" AS "sessionDate"
+    // فيتافوت: آخر نموذج تقرّر فيه «ركّب» أو «لم يركّب» لكل استقبال. «غير محدد» لا يُحسب.
+    // النماذج القديمة قبل حقل الحالة: installedAt وحده يعني «ركّب».
+    const podiatrySessions = await this.prisma.$queryRawUnsafe<Array<{
+      sessionId: string; receptionId: string; patientId: string; sessionDate: Date;
+      installedAt: Date | null; installStatus: 'INSTALLED' | 'NOT_INSTALLED';
+    }>>(
+      `SELECT DISTINCT ON (s."receptionId")
+              s.id AS "sessionId", s."receptionId", r."patientId", s."sessionDate", s."installedAt",
+              CASE WHEN s."installStatus" = 'INSTALLED' OR s."installedAt" IS NOT NULL
+                   THEN 'INSTALLED' ELSE 'NOT_INSTALLED' END AS "installStatus"
        FROM clinic_podiatry.podiatry_sessions s
        JOIN clinic_podiatry.podiatry_receptions r ON r.id = s."receptionId"
-       WHERE s."installedAt" IS NULL
-         AND s."createdAt" <= NOW() - INTERVAL '7 days'
-       ORDER BY s."receptionId", s."createdAt" DESC`,
-    );
+       WHERE s."archivedAt" IS NULL
+         AND (s."installStatus" IN ('INSTALLED', 'NOT_INSTALLED') OR s."installedAt" IS NOT NULL)
+       ORDER BY s."receptionId", s."sessionDate" DESC`,
+    ).catch(() => []);
 
-    const existingSurveys = await this.prisma.patientSurvey.findMany({
-      where: {
-        OR: [
-          { department: 'PROSTHETICS', caseId: { in: prostheticsRows.map((r) => r.caseId) } },
-          { department: 'PODIATRY', caseId: { in: podiatryRows.map((r) => r.receptionId) } },
-        ],
-      },
-      select: { department: true, caseId: true },
-    });
-    const surveyedProsthetics = new Set(existingSurveys.filter((s) => s.department === 'PROSTHETICS').map((s) => s.caseId));
-    const surveyedPodiatry = new Set(existingSurveys.filter((s) => s.department === 'PODIATRY').map((s) => s.caseId));
+    // تاريخ «لم يركّب» غير محفوظ بالنموذج — يُقرأ من سجل تغيّرات حالة التركيب، وإلا تاريخ النموذج
+    const notInstalledIds = podiatrySessions.filter((s) => s.installStatus === 'NOT_INSTALLED').map((s) => s.sessionId);
+    const decidedAt: Record<string, Date> = {};
+    if (notInstalledIds.length) {
+      const rows = await this.prisma.$queryRawUnsafe<Array<{ sessionId: string; at: Date }>>(
+        `SELECT a."resourceId" AS "sessionId", MAX(a."createdAt") AS at
+         FROM public.audit_logs a
+         WHERE a.resource = 'podiatry' AND a."resourceId" = ANY($1::text[])
+           AND a.action = 'PODIATRY_INSTALL_STATUS_CHANGED' AND a.metadata->>'to' = 'NOT_INSTALLED'
+         GROUP BY a."resourceId"`,
+        notInstalledIds,
+      ).catch(() => []);
+      for (const r of rows) decidedAt[r.sessionId] = r.at;
+    }
+    const podiatryRows = podiatrySessions.map((s) => ({
+      refId: s.receptionId,
+      patientId: s.patientId,
+      eventAt: s.installStatus === 'INSTALLED'
+        ? (s.installedAt ?? s.sessionDate)
+        : (decidedAt[s.sessionId] ?? s.sessionDate),
+      sessionId: s.sessionId,
+      sessionDate: s.sessionDate,
+      installStatus: s.installStatus,
+    }));
 
-    const pendingProsthetics = prostheticsRows.filter((r) => !surveyedProsthetics.has(r.caseId));
-    const pendingPodiatry = podiatryRows.filter((r) => !surveyedPodiatry.has(r.receptionId));
+    const physioRows = await this.prisma.$queryRawUnsafe<Array<{ refId: string; patientId: string; eventAt: Date }>>(
+      `SELECT pc.id AS "refId", pc."patientId", COALESCE(pc."dischargedAt", pc."updatedAt") AS "eventAt"
+       FROM clinic_physio.physio_cases pc
+       WHERE pc.status::text = 'DISCHARGED' AND pc."deletedAt" IS NULL`,
+    ).catch(() => []);
 
-    const patientIds = [...new Set([...pendingProsthetics.map((r) => r.patientId), ...pendingPodiatry.map((r) => r.patientId)])];
-    const patients = await this.prisma.patient.findMany({
-      where: { id: { in: patientIds } },
-      select: { id: true, patientNumber: true, firstName: true, lastName: true, phone: true },
-    });
-    const patientMap = Object.fromEntries(patients.map((p) => [p.id, p]));
-    const daysSince = (d: Date) => Math.floor((Date.now() - new Date(d).getTime()) / 86400000);
+    const orthoticsRows = await this.prisma.$queryRawUnsafe<Array<{ refId: string; patientId: string; eventAt: Date }>>(
+      `SELECT r.id AS "refId", r."patientId", COALESCE(r."deliveredAt", r."updatedAt") AS "eventAt"
+       FROM clinic_orthotics.orthotics_receptions r
+       WHERE r.status = 'DELIVERED' AND r."deletedAt" IS NULL`,
+    ).catch(() => []);
+
+    // الاستبيانات الموجودة لمرضى هالحالات — استعلام واحد للأقسام الأربعة
+    const all = [
+      ...prostheticsRows.map((r) => ({ ...r, dept: 'PROSTHETICS' })),
+      ...podiatryRows.map((r) => ({ ...r, dept: 'PODIATRY' })),
+      ...physioRows.map((r) => ({ ...r, dept: 'PHYSIO' })),
+      ...orthoticsRows.map((r) => ({ ...r, dept: 'ORTHOTICS' })),
+    ];
+    const patientIds = [...new Set(all.map((r) => r.patientId))];
+    const surveys = patientIds.length
+      ? await this.prisma.patientSurvey.findMany({
+          where: { patientId: { in: patientIds } },
+          select: { department: true, caseId: true, patientId: true, createdAt: true },
+        })
+      : [];
+    const surveyed = (dept: string, r: { refId: string; patientId: string; eventAt: Date }) =>
+      surveys.some((s) =>
+        (s.department as string) === dept &&
+        (s.caseId === r.refId || (s.patientId === r.patientId && s.createdAt >= new Date(r.eventAt))),
+      );
+    const due = <T extends { refId: string; patientId: string; eventAt: Date }>(dept: string, rows: T[]) =>
+      rows.filter((r) => r.eventAt && new Date(r.eventAt).getTime() <= cutoff && !surveyed(dept, r));
 
     return {
-      prosthetics: pendingProsthetics.map((r) => ({
-        caseId: r.caseId,
+      prosthetics: due('PROSTHETICS', prostheticsRows),
+      podiatry: due('PODIATRY', podiatryRows),
+      physio: due('PHYSIO', physioRows),
+      orthotics: due('ORTHOTICS', orthoticsRows),
+    };
+  }
+
+  async getPendingFollowUps() {
+    const d = await this.collectDueSurveys();
+    const patientIds = [...new Set([...d.prosthetics, ...d.podiatry, ...d.physio, ...d.orthotics].map((r) => r.patientId))];
+    const patients = patientIds.length
+      ? await this.prisma.patient.findMany({
+          where: { id: { in: patientIds } },
+          select: { id: true, patientNumber: true, firstName: true, lastName: true, phone: true },
+        })
+      : [];
+    const patientMap = Object.fromEntries(patients.map((p) => [p.id, p]));
+    const daysSince = (x: Date) => Math.floor((Date.now() - new Date(x).getTime()) / 86400000);
+
+    return {
+      prosthetics: d.prosthetics.map((r) => ({
+        caseId: r.refId,
         patientId: r.patientId,
         patient: patientMap[r.patientId] ?? null,
-        deliveredAt: r.deliveredAt,
-        daysSinceDelivered: daysSince(r.deliveredAt),
+        deliveredAt: r.eventAt,
+        daysSinceDelivered: daysSince(r.eventAt),
       })),
-      podiatry: pendingPodiatry.map((r) => ({
-        receptionId: r.receptionId,
+      podiatry: d.podiatry.map((r) => ({
+        receptionId: r.refId,
         patientId: r.patientId,
         patient: patientMap[r.patientId] ?? null,
+        sessionId: r.sessionId,
         sessionDate: r.sessionDate,
         daysSinceSession: daysSince(r.sessionDate),
+        installStatus: r.installStatus,
+        decidedAt: r.eventAt,
+        daysSinceDecided: daysSince(r.eventAt),
+      })),
+      physio: d.physio.map((r) => ({
+        caseId: r.refId,
+        patientId: r.patientId,
+        patient: patientMap[r.patientId] ?? null,
+        dischargedAt: r.eventAt,
+        daysSinceDischarged: daysSince(r.eventAt),
+      })),
+      orthotics: d.orthotics.map((r) => ({
+        receptionId: r.refId,
+        patientId: r.patientId,
+        patient: patientMap[r.patientId] ?? null,
+        deliveredAt: r.eventAt,
+        daysSinceDelivered: daysSince(r.eventAt),
       })),
     };
   }
@@ -401,11 +511,12 @@ export class SurveysService {
       };
     }
 
-    const byDepartment = { prosthetics: 0, podiatry: 0, physio: 0 };
+    const byDepartment = { prosthetics: 0, podiatry: 0, physio: 0, orthotics: 0 };
     for (const r of byDept) {
       if (r.department === 'PROSTHETICS') byDepartment.prosthetics = r._count.id;
       else if (r.department === 'PODIATRY') byDepartment.podiatry = r._count.id;
       else if (r.department === 'PHYSIO') byDepartment.physio = r._count.id;
+      else if ((r.department as string) === 'ORTHOTICS') byDepartment.orthotics = r._count.id;
     }
 
     const avgRating = agg._avg.overallCompanyRating ?? 0;

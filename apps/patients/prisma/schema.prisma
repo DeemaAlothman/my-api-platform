@@ -81,6 +81,7 @@ enum SurveyDepartment {
   PROSTHETICS
   PODIATRY
   PHYSIO
+  ORTHOTICS
 }
 
 enum SurveyAgeGroup {
@@ -313,4 +314,22 @@ model PatientSurvey {
   @@index([patientId])
   @@index([department])
   @@map("patient_surveys")
+}
+
+// سجل إشعارات «استبيان رضا مطلوب» — سطر لكل جهة وحالة، فلا يُرسل الإشعار
+// إلا مرة وحدة لكل جهة. department: PROSTHETICS | PODIATRY | PHYSIO | ORTHOTICS، و refId رقم
+// الحالة أو الاستقبال. silent = true: حالة قديمة سُجِّلت عند أول تشغيل بلا إشعار.
+model SurveyReminder {
+  id         String   @id @default(uuid())
+  // CENTER_SUPERVISOR: مشرفة المركز بعد 24 ساعة · SALES_REP: مندوبة المبيعات فور الحدث
+  audience   String   @default("CENTER_SUPERVISOR")
+  department String
+  refId      String
+  patientId  String?
+  eventAt    DateTime?
+  silent     Boolean  @default(false)
+  notifiedAt DateTime @default(now())
+
+  @@unique([audience, department, refId])
+  @@map("survey_reminders")
 }
