@@ -129,8 +129,8 @@ export class PatientsController {
   // لم يركّب، فيزيائي: التخريج) ولسا ما تقيّموا — لازم تكون قبل :id حتى ما تتصادم المسارات
   @Get('surveys/pending-followups')
   @Permission(PERMISSIONS.CLINIC_PATIENTS.SURVEYS_VIEW)
-  getPendingFollowUps() {
-    return this.surveys.getPendingFollowUps();
+  getPendingFollowUps(@Query('podiatryInstallStatus') podiatryInstallStatus?: string) {
+    return this.surveys.getPendingFollowUps(podiatryInstallStatus);
   }
 
   @Get('surveys/:id')

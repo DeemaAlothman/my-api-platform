@@ -420,8 +420,21 @@ export class SurveysService {
     };
   }
 
-  async getPendingFollowUps() {
+  // podiatryInstallStatus: INSTALLED («ركّب») أو NOT_INSTALLED («لم يركّب») — يفلتر مصفوفة
+  // فيتافوت وحدها، وغيابه يعرض الاتنين. podiatryCounts دائماً عن الكل، لعدّادات التبويبين.
+  async getPendingFollowUps(podiatryInstallStatus?: string) {
+    if (podiatryInstallStatus && !['INSTALLED', 'NOT_INSTALLED'].includes(podiatryInstallStatus)) {
+      throw new BadRequestException({
+        code: 'INVALID_INSTALL_STATUS',
+        message: 'podiatryInstallStatus يجب أن يكون INSTALLED أو NOT_INSTALLED',
+      });
+    }
     const d = await this.collectDueSurveys();
+    const podiatryCounts = {
+      installed: d.podiatry.filter((r) => r.installStatus === 'INSTALLED').length,
+      notInstalled: d.podiatry.filter((r) => r.installStatus === 'NOT_INSTALLED').length,
+    };
+    if (podiatryInstallStatus) d.podiatry = d.podiatry.filter((r) => r.installStatus === podiatryInstallStatus);
     const patientIds = [...new Set([...d.prosthetics, ...d.podiatry, ...d.physio, ...d.orthotics].map((r) => r.patientId))];
     const patients = patientIds.length
       ? await this.prisma.patient.findMany({
@@ -465,6 +478,7 @@ export class SurveysService {
         deliveredAt: r.eventAt,
         daysSinceDelivered: daysSince(r.eventAt),
       })),
+      podiatryCounts,
     };
   }
 
