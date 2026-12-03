@@ -778,3 +778,52 @@ model SalesInvoiceItem {
   @@map("sales_invoice_items")
   @@schema("warehouse")
 }
+
+// ── القطع غير المعرّفة ───────────────────────────────────────────────────
+// قطعة كتبها الفني بيده (كود واسم) بالأطراف الصناعية أو المقومات ولا يطابق كودُها
+// صنفاً بالمستودع. أمين المستودع (صلاحية warehouse.unidentified_parts.manage)
+// يربطها بصنف موجود، أو يعرّفها صنفاً جديداً، أو يرفضها بسبب. عند الربط أو
+// التعريف يُفتح طلب مواد لها، ويُكتب الصنف على القطعة نفسها.
+// بديل «طلبات القطع» في المخزون الطبي الملغى.
+enum UnidentifiedPartStatus {
+  PENDING   // بانتظار أمين المستودع
+  LINKED    // رُبطت بصنف موجود
+  CREATED   // عُرِّفت صنفاً جديداً
+  REJECTED  // رُفضت بسبب
+  CANCELLED // حُذفت القطعة من الحالة قبل البتّ فيها
+
+  @@schema("warehouse")
+}
+
+model UnidentifiedPart {
+  id                String                 @id @default(uuid())
+  // PROSTHETICS | ORTHOTICS
+  department        String
+  // قطعة الحالة: prosthesis_components.id أو orthotics_components.id — بلا FK (خدمة أخرى)
+  componentId       String
+  // الحالة (prosthetics_cases.id) أو الاستقبال (orthotics_receptions.id)
+  caseId            String
+  patientId         String?
+  partCode          String
+  partName          String
+  quantity          Int                    @default(1)
+  note              String?
+  supplier          String?
+  requestedByUserId String
+  status            UnidentifiedPartStatus @default(PENDING)
+  rejectReason      String?
+  warehouseItemId   String?
+  materialRequestId String?
+  resolvedByUserId  String?
+  resolvedAt        DateTime?
+  // طلب المخزون الطبي القديم الذي حُوِّل إلى هنا (إن وُجد)
+  legacyInventoryRequestId String?
+  createdAt         DateTime               @default(now())
+  updatedAt         DateTime               @updatedAt
+
+  @@unique([department, componentId])
+  @@index([status])
+  @@index([caseId])
+  @@map("unidentified_parts")
+  @@schema("warehouse")
+}

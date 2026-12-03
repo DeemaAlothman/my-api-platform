@@ -665,8 +665,72 @@ export class ReceptionsService {
     return rows[0]?.id;
   }
 
+  // صنف المستودع الفعّال بنفس الكود تماماً
+  private async findWarehouseItemIdByCode(code: string): Promise<string | null> {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id FROM warehouse.items WHERE "partCode" = $1 AND "isActive" = true AND "deletedAt" IS NULL LIMIT 1`,
+      code,
+    ).catch(() => [] as Array<{ id: string }>);
+    return rows[0]?.id ?? null;
+  }
+
+  // تبليغ المستودع بقطعة يدوية لا يطابقها صنف — أمين المستودع يربطها أو يعرّفها أو يرفضها.
+  // غير حاجب: القطعة محفوظة بالاستقبال وإن تعذّر التبليغ.
+  private async reportUnidentifiedPart(body: {
+    componentId: string; caseId: string; patientId: string | null; partCode: string; partName: string;
+    note?: string | null; supplier?: string | null; requestedByUserId: string;
+  }): Promise<{ id: string; status: string; rejectReason: string | null } | null> {
+    try {
+      const res = await fetch(`${WAREHOUSE_URL}/api/v1/warehouse/unidentified-parts/internal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-token': INTERNAL_TOKEN },
+        body: JSON.stringify({
+          department: 'ORTHOTICS', ...body,
+          note: body.note ?? undefined, supplier: body.supplier ?? undefined, patientId: body.patientId ?? undefined,
+        }),
+      });
+      const json: any = await res.json().catch(() => null);
+      const p = json?.data ?? json;
+      if (!res.ok || !p?.id) {
+        console.error(`[orthotics] reportUnidentifiedPart failed for component ${body.componentId}: HTTP ${res.status}`);
+        return null;
+      }
+      return { id: p.id, status: p.status, rejectReason: p.rejectReason ?? null };
+    } catch (e: any) {
+      console.error(`[orthotics] reportUnidentifiedPart failed for component ${body.componentId}: ${e?.message}`);
+      return null;
+    }
+  }
+
+  // حالة «القطعة غير المعرّفة» لكل قطعة — قراءة مباشرة من جدول المستودع
+  private async unidentifiedPartsByComponent(componentIds: string[]) {
+    const map = new Map<string, { id: string; status: string; rejectReason: string | null; warehouseItemId: string | null; materialRequestId: string | null }>();
+    if (componentIds.length === 0) return map;
+    const rows = await this.prisma.$queryRawUnsafe<Array<{
+      id: string; componentId: string; status: string; rejectReason: string | null;
+      warehouseItemId: string | null; materialRequestId: string | null;
+    }>>(
+      `SELECT id, "componentId", status::text AS status, "rejectReason", "warehouseItemId", "materialRequestId"
+       FROM warehouse.unidentified_parts WHERE department = 'ORTHOTICS' AND "componentId" = ANY($1::text[])`,
+      componentIds,
+    ).catch(() => [] as any[]);
+    for (const r of rows) {
+      map.set(r.componentId, {
+        id: r.id, status: r.status, rejectReason: r.rejectReason,
+        warehouseItemId: r.warehouseItemId, materialRequestId: r.materialRequestId,
+      });
+    }
+    return map;
+  }
+
   async addComponent(receptionId: string, dto: AddComponentDto, userId: string) {
-    await this.findReceptionOrThrow(receptionId);
+    const reception = await this.findReceptionOrThrow(receptionId);
+
+    // قطعة يدوية كودها يطابق صنفاً بالمستودع تماماً ← تُعامَل كأنها اختيرت منه
+    if (!dto.warehouseItemId && dto.partCode) {
+      const matchedItemId = await this.findWarehouseItemIdByCode(dto.partCode);
+      if (matchedItemId) dto = { ...dto, warehouseItemId: matchedItemId };
+    }
 
     let partCode = dto.partCode ?? null;
     let partName = dto.partName ?? null;
@@ -749,11 +813,26 @@ export class ReceptionsService {
       } catch { /* طلب المواد اختياري — فشله لا يكسر حفظ القطعة */ }
     }
 
+    // قطعة يدوية بلا صنف ← «قطعة غير معرّفة» عند أمين المستودع
+    const unidentifiedPart = dto.warehouseItemId
+      ? null
+      : await this.reportUnidentifiedPart({
+          componentId: component.id,
+          caseId: receptionId,
+          patientId: reception.patientId ?? null,
+          partCode: partCode!,
+          partName: partName!,
+          note: dto.note ?? null,
+          supplier: dto.supplier ?? null,
+          requestedByUserId: userId,
+        });
+
     const names = await this.resolveActorNames([userId]);
     return {
       ...component,
       warehouseItem,
       materialRequest,
+      unidentifiedPart,
       addedByName: names[userId] ?? null,
     };
   }
@@ -795,6 +874,7 @@ export class ReceptionsService {
     }
 
     const names = await this.resolveActorNames(components.map((c) => c.addedBy));
+    const unidentified = await this.unidentifiedPartsByComponent(components.map((c) => c.id));
 
     return components.map((c) => ({
       ...c,
@@ -802,6 +882,7 @@ export class ReceptionsService {
       materialRequest: c.materialRequestId
         ? { materialRequestId: c.materialRequestId, status: requestMap.get(c.materialRequestId) ?? null }
         : null,
+      unidentifiedPart: unidentified.get(c.id) ?? null,
       addedByName: names[c.addedBy] ?? null,
     }));
   }

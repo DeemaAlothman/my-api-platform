@@ -21,4 +21,8 @@ export class AddComponentDto {
 
   @IsIn(['WAREHOUSE', 'EXTERNAL'])
   sourceLocation: string;
+
+  // ملاحظة اختيارية للقطعة اليدوية — تصل لأمين المستودع مع «القطعة غير المعرّفة»
+  @IsOptional() @IsString()
+  note?: string;
 }

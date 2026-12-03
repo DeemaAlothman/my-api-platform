@@ -83,11 +83,11 @@ export class StockService {
     }));
   }
 
-  async listMovements(query: { warehouseId?: string; itemId?: string; page?: number; limit?: number }) {
+  async listMovements(query: { warehouseIds?: string[]; itemId?: string; page?: number; limit?: number }) {
     const page = Math.max(1, query.page || 1);
     const limit = Math.min(100, Math.max(1, query.limit || 20));
     const where: any = {};
-    if (query.warehouseId) where.warehouseId = query.warehouseId;
+    if (query.warehouseIds?.length) where.warehouseId = { in: query.warehouseIds };
     if (query.itemId) where.itemId = query.itemId;
 
     const [items, total] = await Promise.all([
@@ -115,7 +115,7 @@ export class StockService {
   }
 
   // المواد تحت الحد الأدنى — حسب حد المستودع الخاص إن وُجد، وإلا الحد العام على الصنف
-  async lowStock(warehouseId?: string) {
+  async lowStock(warehouseIds: string[] = []) {
     const rows = await this.prisma.$queryRawUnsafe<Array<{
       warehouseId: string; itemId: string; onHandQty: string; reservedQty: string;
       name: string; nameAr: string | null; sku: string; effectiveMinStock: string;
@@ -129,9 +129,9 @@ export class StockService {
        WHERE i."stockAlert" = true
          AND COALESCE(s."minStock", i."minStock") IS NOT NULL
          AND b."onHandQty" <= COALESCE(s."minStock", i."minStock")
-         ${warehouseId ? 'AND b."warehouseId" = $1' : ''}
+         ${warehouseIds.length ? 'AND b."warehouseId" = ANY($1::text[])' : ''}
        ORDER BY (b."onHandQty" / NULLIF(COALESCE(s."minStock", i."minStock"), 0)) ASC`,
-      ...(warehouseId ? [warehouseId] : []),
+      ...(warehouseIds.length ? [warehouseIds] : []),
     );
     return rows;
   }

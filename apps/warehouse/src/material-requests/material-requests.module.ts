@@ -8,5 +8,6 @@ import { InventoryCountsModule } from '../inventory-counts/inventory-counts.modu
   imports: [InventoryCountsModule],
   controllers: [MaterialRequestsController, MaterialRequestsInternalController],
   providers: [MaterialRequestsService, PrismaService],
+  exports: [MaterialRequestsService],
 })
 export class MaterialRequestsModule {}

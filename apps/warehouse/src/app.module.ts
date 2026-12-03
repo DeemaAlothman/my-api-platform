@@ -18,6 +18,7 @@ import { QuotationsModule } from './quotations/quotations.module';
 import { SalesInvoicesModule } from './sales-invoices/sales-invoices.module';
 import { ReportsModule } from './reports/reports.module';
 import { PricingModule } from './pricing/pricing.module';
+import { UnidentifiedPartsModule } from './unidentified-parts/unidentified-parts.module';
 import { JwtStrategy, PRISMA_FOR_JWT } from '@shared/auth';
 import { AuditInterceptor } from './common/interceptors/audit.interceptor';
 
@@ -43,6 +44,7 @@ import { AuditInterceptor } from './common/interceptors/audit.interceptor';
     SalesInvoicesModule,
     ReportsModule,
     PricingModule,
+    UnidentifiedPartsModule,
   ],
   providers: [
     PrismaService,

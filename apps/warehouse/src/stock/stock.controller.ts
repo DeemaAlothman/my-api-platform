@@ -7,6 +7,13 @@ import { Permission } from '@shared';
 import { User } from '@shared/auth/decorators/current-user.decorator';
 import { PERMISSIONS } from '@shared/constants/permissions.constants';
 
+// أكثر من مستودع: ?warehouseId=a&warehouseId=b (أو ?warehouseId=a,b). الغياب = كل المستودعات
+const toIdList = (v?: string | string[]): string[] =>
+  (Array.isArray(v) ? v : v ? [v] : [])
+    .flatMap((x) => String(x).split(','))
+    .map((x) => x.trim())
+    .filter(Boolean);
+
 @Controller('warehouse/stock')
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 export class StockController {
@@ -21,13 +28,13 @@ export class StockController {
   @Get('movements')
   @Permission(PERMISSIONS.WAREHOUSE.STOCK_READ)
   listMovements(
-    @Query('warehouseId') warehouseId?: string,
+    @Query('warehouseId') warehouseId?: string | string[],
     @Query('itemId') itemId?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
   ) {
     return this.service.listMovements({
-      warehouseId,
+      warehouseIds: toIdList(warehouseId),
       itemId,
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
@@ -42,8 +49,8 @@ export class StockController {
 
   @Get('low-stock')
   @Permission(PERMISSIONS.WAREHOUSE.STOCK_READ)
-  lowStock(@Query('warehouseId') warehouseId?: string) {
-    return this.service.lowStock(warehouseId);
+  lowStock(@Query('warehouseId') warehouseId?: string | string[]) {
+    return this.service.lowStock(toIdList(warehouseId));
   }
 
   @Post('min-stock')

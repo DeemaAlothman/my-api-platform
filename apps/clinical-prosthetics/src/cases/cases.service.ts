@@ -24,7 +24,6 @@ const PATIENTS_URL = process.env.PATIENTS_SERVICE_URL || 'http://patients:4010';
 const INTERNAL_TOKEN = process.env.INTERNAL_SERVICE_TOKEN || '';
 // مسار خدمة المستودع الجديدة — يعمل بالتوازي مع النظام القديم فقط، ولا يستبدله (انظر addComponent)
 const WAREHOUSE_URL = process.env.WAREHOUSE_SERVICE_URL || 'http://warehouse:4018';
-const WAREHOUSE_ENABLED = process.env.WAREHOUSE_ENABLED === 'true';
 
 // حقول قسم "العضلات وحركة المفاصل" — أي حقل غير هدول يُحسب على أنه قسم "الطرف"
 const UPPER_MUSCLE_KEYS = ['romData', 'canBalanceOneSide'];
@@ -371,12 +370,6 @@ export class CasesService {
     return c;
   }
 
-  private readonly INVENTORY_MANAGER_IDS = [
-    '415be69c-749b-41f5-a800-43b63baa794c',
-    'f2297d60-1c06-44d7-b68d-cc5980affd37',
-    '0aa5dc3e-d1e1-4b11-ac92-b4a6648556cc',
-  ];
-
   // إشعار مندوبي المبيعات (مسمى وظيفي VTX-JTL-000024) لتعبئة استبيان رضا العميل
   private async notifySalesRepsForSurvey(patientId: string, department: 'PROSTHETICS' | 'PODIATRY' | 'PHYSIO', caseId: string) {
     try {
@@ -404,23 +397,6 @@ export class CasesService {
         ).catch(() => {});
       }
     } catch (_) {}
-  }
-
-  private async notifyInventoryManagers(partCode: string, partName: string, caseId: string, requestId: string | null) {
-    const msgAr = `طلب قطعة جديد: ${partName} (${partCode})`;
-    const data = JSON.stringify({ requestId, caseId, partCode, partName });
-    for (const managerId of this.INVENTORY_MANAGER_IDS) {
-      try {
-        await this.prisma.$queryRawUnsafe(
-          `INSERT INTO users.notifications
-             (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", "isRead", "data", "createdAt")
-           VALUES
-             (gen_random_uuid(), $1, 'INVENTORY_REQUEST',
-              'طلب قطعة — أطراف صناعية', 'Part Request — Prosthetics', $2, $3, false, $4::jsonb, NOW())`,
-          managerId, msgAr, msgAr, data,
-        );
-      } catch (_) {}
-    }
   }
 
   // ── Cases CRUD ────────────────────────────────────────────────────────────
@@ -1218,13 +1194,59 @@ export class CasesService {
 
   // ── Components ────────────────────────────────────────────────────────────
 
-  // يبحث عن صنف بالمخزون عبر كوده — قراءة فقط، عبر استعلام عابر للـ schema
-  private async findInventoryItemIdByCode(code: string): Promise<string | null> {
+  // صنف المستودع الفعّال بنفس الكود تماماً — قراءة فقط، عبر استعلام عابر للـ schema
+  private async findWarehouseItemIdByCode(code: string): Promise<string | null> {
     const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
-      `SELECT id FROM clinic_inventory.inventory_items WHERE "partCode" = $1 AND "isActive" = true AND status IS NULL LIMIT 1`,
+      `SELECT id FROM warehouse.items WHERE "partCode" = $1 AND "isActive" = true AND "deletedAt" IS NULL LIMIT 1`,
       code,
     ).catch(() => [] as Array<{ id: string }>);
     return rows[0]?.id ?? null;
+  }
+
+  // تبليغ المستودع بقطعة يدوية لا يطابقها صنف — أمين المستودع يربطها أو يعرّفها أو يرفضها.
+  // غير حاجب: القطعة محفوظة بالحالة وإن تعذّر التبليغ.
+  private async reportUnidentifiedPart(body: {
+    componentId: string; caseId: string; patientId: string | null; partCode: string; partName: string;
+    note?: string | null; supplier?: string | null; requestedByUserId: string;
+  }): Promise<{ id: string; status: string; rejectReason: string | null } | null> {
+    try {
+      const res = await fetch(`${WAREHOUSE_URL}/api/v1/warehouse/unidentified-parts/internal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-token': INTERNAL_TOKEN },
+        body: JSON.stringify({ department: 'PROSTHETICS', ...body, note: body.note ?? undefined, supplier: body.supplier ?? undefined, patientId: body.patientId ?? undefined }),
+      });
+      const json: any = await res.json().catch(() => null);
+      const p = json?.data ?? json;
+      if (!res.ok || !p?.id) {
+        this.logger.error(`reportUnidentifiedPart failed for component ${body.componentId}: HTTP ${res.status}`);
+        return null;
+      }
+      return { id: p.id, status: p.status, rejectReason: p.rejectReason ?? null };
+    } catch (e: any) {
+      this.logger.error(`reportUnidentifiedPart failed for component ${body.componentId}: ${e?.message}`);
+      return null;
+    }
+  }
+
+  // حالة «القطعة غير المعرّفة» لكل قطعة — قراءة مباشرة من جدول المستودع
+  private async unidentifiedPartsByComponent(componentIds: string[]) {
+    const map = new Map<string, { id: string; status: string; rejectReason: string | null; warehouseItemId: string | null; materialRequestId: string | null }>();
+    if (componentIds.length === 0) return map;
+    const rows = await this.prisma.$queryRawUnsafe<Array<{
+      id: string; componentId: string; status: string; rejectReason: string | null;
+      warehouseItemId: string | null; materialRequestId: string | null;
+    }>>(
+      `SELECT id, "componentId", status::text AS status, "rejectReason", "warehouseItemId", "materialRequestId"
+       FROM warehouse.unidentified_parts WHERE department = 'PROSTHETICS' AND "componentId" = ANY($1::text[])`,
+      componentIds,
+    ).catch(() => [] as any[]);
+    for (const r of rows) {
+      map.set(r.componentId, {
+        id: r.id, status: r.status, rejectReason: r.rejectReason,
+        warehouseItemId: r.warehouseItemId, materialRequestId: r.materialRequestId,
+      });
+    }
+    return map;
   }
 
   // يجيب id المستودع الرئيسي الافتراضي (WH-MAIN) — قراءة فقط، عبر استعلام عابر للـ schema
@@ -1303,7 +1325,7 @@ export class CasesService {
   }
 
   async addComponent(caseId: string, dto: AddComponentDto, userId: string) {
-    await this.findCaseOrThrow(caseId);
+    const prosthCase = await this.findCaseOrThrow(caseId);
     await this.autoAdvanceStatus(caseId, 'ASSESSMENT');
 
     if (dto.warehouseItemId) {
@@ -1313,20 +1335,17 @@ export class CasesService {
       throw new BadRequestException({ code: 'PART_CODE_NAME_REQUIRED', message: 'أدخل كود القطعة واسمها، أو اختر صنفاً من المستودع' });
     }
 
-    // إذا ما انبعت inventoryItemId، نبحث تلقائياً بالكود. إذا ما لقينا تطابق، نحفظ بدون خصم من المخزون
-    let inventoryItemId = dto.inventoryItemId ?? null;
-    let matchedInInventory = true;
-    if (!inventoryItemId) {
-      inventoryItemId = await this.findInventoryItemIdByCode(dto.partCode);
-      matchedInInventory = !!inventoryItemId;
+    // كود يطابق صنفاً بالمستودع تماماً ← تُعامَل كأنها اختيرت منه (طلب مواد مباشر)
+    const matchedItemId = await this.findWarehouseItemIdByCode(dto.partCode);
+    if (matchedItemId) {
+      return this.addComponentFromWarehouse(caseId, { ...dto, warehouseItemId: matchedItemId }, userId);
     }
 
-    let inventoryRequest: { requestId: string; status: string; notes: string | null } | null = null;
-
+    // قطعة يدوية بلا صنف ← «قطعة غير معرّفة» عند أمين المستودع. لم يعد يُفتح أي طلب
+    // بالمخزون الطبي الملغى، ولا يُرسل إشعار INVENTORY_REQUEST.
     const component = await this.prisma.prosthesisComponent.create({
       data: {
         caseId,
-        inventoryItemId,
         partCode: dto.partCode,
         partName: dto.partName,
         supplier: dto.supplier,
@@ -1336,94 +1355,18 @@ export class CasesService {
       },
     });
 
-    // إنشاء record طلب في المخزون (PENDING) مرتبط بالصنف الحقيقي دائماً
-    // لو الـ inventoryItemId يشير لطلب سابق (status != null) نرجع للصنف الأصلي عبر linkedInventoryItemId
-    try {
-      // نبحث عن الصنف الحقيقي إن وجد، ونجهّز بيانات الطلب
-      let realItemId: string | null = null;
-      let reqPartCode = dto.partCode;
-      let reqName = dto.partName;
-      let reqUnit = 'قطعة';
+    const unidentifiedPart = await this.reportUnidentifiedPart({
+      componentId: component.id,
+      caseId,
+      patientId: prosthCase.patientId ?? null,
+      partCode: dto.partCode,
+      partName: dto.partName,
+      note: dto.reason ?? null,
+      supplier: dto.supplier ?? null,
+      requestedByUserId: userId,
+    });
 
-      if (inventoryItemId) {
-        const rows = await this.prisma.$queryRawUnsafe<Array<{
-          partCode: string; name: string; unit: string;
-          status: string | null; linkedInventoryItemId: string | null;
-        }>>(
-          `SELECT "partCode", name, unit, status, "linkedInventoryItemId"
-           FROM clinic_inventory.inventory_items WHERE id = $1 LIMIT 1`,
-          inventoryItemId,
-        );
-        if (rows[0]) {
-          realItemId = rows[0].status !== null && rows[0].linkedInventoryItemId
-            ? rows[0].linkedInventoryItemId
-            : inventoryItemId;
-
-          const realRows = realItemId !== inventoryItemId
-            ? await this.prisma.$queryRawUnsafe<Array<{ partCode: string; name: string; unit: string }>>(
-                `SELECT "partCode", name, unit FROM clinic_inventory.inventory_items WHERE id = $1 LIMIT 1`,
-                realItemId,
-              )
-            : rows;
-
-          const item = realRows[0] ?? rows[0];
-          reqPartCode = item.partCode;
-          reqName = item.name;
-          reqUnit = item.unit;
-        }
-      }
-
-      // دائماً أنشئ طلب PENDING — حتى لو القطعة مو موجودة بالمخزون (linkedInventoryItemId = null)
-      const requestRows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
-        `INSERT INTO clinic_inventory.inventory_items
-           (id, "partCode", name, unit, status, "requestedByUserId", "linkedInventoryItemId",
-            "isActive", "currentStock", "createdAt", "updatedAt")
-         VALUES
-           (gen_random_uuid(), $1, $2, $3, 'PENDING', $4, $5, true, 0, NOW(), NOW())
-         RETURNING id`,
-        reqPartCode, reqName, reqUnit, userId, realItemId,
-      );
-
-      if (requestRows[0]?.id) {
-        await this.prisma.prosthesisComponent.update({
-          where: { id: component.id },
-          data: { inventoryItemId: requestRows[0].id },
-        });
-        (component as any).inventoryItemId = requestRows[0].id;
-        inventoryRequest = { requestId: requestRows[0].id, status: 'PENDING', notes: null };
-      }
-    } catch (_) {}
-
-    await this.notifyInventoryManagers(dto.partCode, dto.partName, caseId, inventoryRequest?.requestId ?? null);
-
-    // ── مسار تجريبي موازٍ لخدمة warehouse الجديدة ──────────────────────────
-    // خلف مفتاح إيقاف افتراضي (WAREHOUSE_ENABLED=false) — لا يُستبدل أي شيء أعلاه؛
-    // هذا نداء إضافي بحت داخل try/catch منفصل، فشله لا يكسر إنشاء المكوّن ولا يغيّر
-    // الرد المُرجَع (matchedInInventory/inventoryRequest أعلاه يبقيان كما هما تماماً).
-    if (WAREHOUSE_ENABLED) {
-      try {
-        const res = await fetch(`${WAREHOUSE_URL}/api/v1/warehouse/material-requests/internal/from-part-code`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-internal-token': INTERNAL_TOKEN },
-          body: JSON.stringify({
-            partCode: dto.partCode,
-            quantity: 1,
-            referenceType: 'PROSTHETICS_CASE',
-            referenceId: caseId,
-            requestedByUserId: userId,
-          }),
-        });
-        const json: any = await res.json().catch(() => null);
-        if (json?.data?.matched) {
-          await this.prisma.prosthesisComponent.update({
-            where: { id: component.id },
-            data: { warehouseItemId: json.data.itemId, materialRequestId: json.data.materialRequestId },
-          });
-        }
-      } catch { /* تجريبي وموازٍ فقط — لا يجوز أن يكسر تدفق إضافة المكوّن الحالي */ }
-    }
-
-    return { ...component, matchedInInventory, inventoryRequest };
+    return { ...component, matchedInInventory: false, inventoryRequest: null, unidentifiedPart };
   }
 
   // إضافة عدة مكونات بنداء واحد (نفس منطق addComponent لكل عنصر)
@@ -1472,17 +1415,22 @@ export class CasesService {
       for (const w of whItems) warehouseMap.set(w.id, w);
     }
 
+    // القطع اليدوية الجديدة: حالتها عند أمين المستودع («قطعة غير معرّفة»)
+    const unidentified = await this.unidentifiedPartsByComponent(components.map((c: any) => c.id));
+
     return components.map((c: any) => {
       const inv = c.inventoryItemId ? itemMap.get(c.inventoryItemId) : null;
       const hasRequest = inv && inv.status !== null;
       return {
         ...c,
+        // طلب المخزون الطبي القديم — للعرض فقط، للقطع القديمة
         inventoryRequest: hasRequest ? {
           requestId: c.inventoryItemId,
           status: inv.status,
           notes: inv.notes,
         } : null,
         warehouseItem: c.warehouseItemId ? (warehouseMap.get(c.warehouseItemId) ?? null) : null,
+        unidentifiedPart: unidentified.get(c.id) ?? null,
       };
     });
   }
@@ -1813,16 +1761,23 @@ export class CasesService {
     const components = await this.prisma.prosthesisComponent.findMany({ where: { caseId } });
     if (!components.length) return;
 
+    // القطع القديمة: طلبها بالمخزون الطبي مقبول (APPROVED)
     const itemIds = components.map((c: any) => c.inventoryItemId).filter(Boolean);
-    if (!itemIds.length) return;
-
-    const invItems = await this.prisma.$queryRawUnsafe<Array<{ id: string; status: string }>>(
-      `SELECT id, status::text AS status FROM clinic_inventory.inventory_items WHERE id = ANY($1::text[])`,
-      itemIds,
-    ).catch(() => [] as any[]);
-
+    const invItems = itemIds.length
+      ? await this.prisma.$queryRawUnsafe<Array<{ id: string; status: string }>>(
+          `SELECT id, status::text AS status FROM clinic_inventory.inventory_items WHERE id = ANY($1::text[])`,
+          itemIds,
+        ).catch(() => [] as any[])
+      : [];
     const approvedIds = new Set(invItems.filter(i => i.status === 'APPROVED').map(i => i.id));
-    const approvedComponents = components.filter((c: any) => approvedIds.has(c.inventoryItemId));
+
+    // القطع اليدوية الجديدة: ربطها أمين المستودع بصنف أو عرّفها — ما يقابل «مقبول» قديماً
+    const unidentified = await this.unidentifiedPartsByComponent(components.map((c: any) => c.id));
+    const resolvedInWarehouse = (id: string) => ['LINKED', 'CREATED'].includes(unidentified.get(id)?.status ?? '');
+
+    const approvedComponents = components.filter(
+      (c: any) => approvedIds.has(c.inventoryItemId) || resolvedInWarehouse(c.id),
+    );
     if (!approvedComponents.length) return;
 
     let form = await this.prisma.prostheticDeliveryForm.findUnique({ where: { caseId } });

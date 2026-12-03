@@ -53,7 +53,7 @@ export class ReportsService {
   }
 
   lowStock(warehouseId?: string) {
-    return this.stock.lowStock(warehouseId);
+    return this.stock.lowStock(warehouseId ? [warehouseId] : []);
   }
 
   // ملخص حركة المخزون بفترة — إجمالي وارد/صادر لكل صنف/مستودع

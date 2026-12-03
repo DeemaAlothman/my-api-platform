@@ -408,6 +408,8 @@ export const PERMISSIONS = {
     REPORTS_READ: 'warehouse.reports.read',
     PRICING_PROSTHETICS_VIEW:   'warehouse.pricing.prosthetics.view',
     PRICING_PROSTHETICS_MANAGE: 'warehouse.pricing.prosthetics.manage',
+    // أمين المستودع: القطع غير المعرّفة من الأطراف والمقومات (ربط/تعريف/رفض) + إشعارها
+    UNIDENTIFIED_PARTS_MANAGE: 'warehouse.unidentified_parts.manage',
   },
   CLINIC_REPORTS: {
     VIEW_CLINICAL: 'clinic.reports.view_clinical',
