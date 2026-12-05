@@ -59,9 +59,10 @@ export class JobApplicationsController {
     return this.jobApplications.ceoApprove(id, req.user);
   }
 
-  // رفض المدير التنفيذي — يعيد الطلب إلى الموارد البشرية مع سبب
+  // إعادة الطلب إلى الموارد البشرية مع سبب — بصلاحيةٍ مستقلةٍ عن الموافقة، فمن يُعيد
+  // ليس بالضرورة من يُوظِّف. والمسارُ باقٍ باسمه كيلا ينكسر ما يناديه.
   @UseGuards(JwtAuthGuard, PermissionsGuard)
-  @Permission('job-applications:ceo-approve')
+  @Permission('job-applications:ceo-return')
   @Patch(':id/ceo-reject')
   ceoReject(@Param('id') id: string, @Body() dto: CeoRejectDto, @Req() req: any) {
     return this.jobApplications.ceoReject(id, dto, req.user);

@@ -213,7 +213,8 @@ export const PERMISSIONS = {
   JOB_APPLICATIONS: {
     READ:        'job-applications:read',
     UPDATE:      'job-applications:update',
-    CEO_APPROVE: 'job-applications:ceo-approve',
+    CEO_APPROVE: 'job-applications:ceo-approve', // الموافقة على التوظيف — تنقل الطلب إلى HIRED
+    CEO_RETURN:  'job-applications:ceo-return',  // إعادة الطلب إلى الموارد البشرية مع سبب — منفصلة عن الموافقة
   },
 
   // ── Custodies ──────────────────────────────────────────────────────
