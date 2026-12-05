@@ -11,8 +11,15 @@ import { PERMISSIONS } from '@shared/constants/permissions.constants';
 export class CurrenciesController {
   constructor(private readonly service: CurrenciesService) {}
 
+  // قائمةُ العملات مرجعٌ تحتاجه نوافذُ الحركات، فلا تُحجَب عمّن يُسجِّل حركةً وهو
+  // لا يَقرأ الصناديق: حَجبُها كان يُعطِّل نافذةً يملك صاحبُها حقَّ فتحِها.
+  // وهي أسماءُ عملاتٍ ورموزُها — لا رصيدَ فيها ولا مبلغ.
   @Get()
-  @Permission(PERMISSIONS.CASHBOX.BOXES_READ)
+  @Permission(
+    PERMISSIONS.CASHBOX.BOXES_READ,
+    PERMISSIONS.CASHBOX.TRANSACTIONS_DEPOSIT,
+    PERMISSIONS.CASHBOX.TRANSACTIONS_CREATE,
+  )
   list() {
     return this.service.listCurrencies();
   }
