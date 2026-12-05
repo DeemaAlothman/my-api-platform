@@ -19,6 +19,20 @@ export class NotificationWatcherCron {
   // حقيقي). أول مرة نشتغل بعد الربط، بيبلّش الإرسال بس من هالنقطة وطالع
   private readonly startedAt = new Date();
 
+  /**
+   * أقلُّ فاصلٍ بين رسالةٍ وأخرى. الرسائلُ تُرسَل واحدةً واحدةً في طابور، لا دفعةً
+   * واحدة: دفعةٌ متلاحقةٌ من عشرات الرسائل تُعرِّض الرقمَ للحظر.
+   */
+  private readonly minGapMs =
+    Math.max(0, Number(process.env.WHATSAPP_MIN_GAP_SECONDS ?? 60)) * 1000;
+
+  /**
+   * لحظةُ آخرِ محاولةِ إرسال. تُقرَأ من السجل مرةً واحدةً عند أول دورةٍ بعد الإقلاع،
+   * فلا تنطلق دفعةٌ متسارعةٌ لمجرَّد إعادةِ تشغيل الخدمة — وإلا ضاع الفاصلُ كلَّما
+   * أُعيد تشغيلها.
+   */
+  private lastAttemptAt: number | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly baileys: BaileysClientService,
@@ -31,6 +45,16 @@ export class NotificationWatcherCron {
   async pollAndSend() {
     const status = this.baileys.getStatus();
     if (!status.connected) return; // ما في اتصال واتساب فعّال — نحاول بالدورة الجاية
+
+    // أولُ دورةٍ بعد الإقلاع: نستعيد لحظةَ آخرِ إرسالٍ من السجل بدل أن نبدأ من الصفر
+    if (this.lastAttemptAt === null) {
+      const rows = await this.prisma
+        .$queryRawUnsafe<Array<{ last: Date | null }>>(
+          `SELECT MAX("sentAt") AS last FROM whatsapp.whatsapp_logs WHERE status = 'SENT'`,
+        )
+        .catch(() => [] as Array<{ last: Date | null }>);
+      this.lastAttemptAt = rows[0]?.last ? new Date(rows[0].last).getTime() : 0;
+    }
 
     let pending: PendingNotification[];
     try {
@@ -68,13 +92,29 @@ export class NotificationWatcherCron {
       }
 
       const phone = phoneMap.get(n.userId);
-      try {
-        if (!phone) {
-          await this.prisma.whatsAppLog.create({
+
+      // من لا رقمَ له لا رسالةَ له: يُسجَّل ويُمَرّ عليه فوراً، فلا يَستهلك الفاصلَ
+      // ولا يؤخِّر مَن بعده دقيقةً بلا سبب.
+      if (!phone) {
+        await this.prisma.whatsAppLog
+          .create({
             data: { notificationId: n.id, userId: n.userId, phone: null, status: 'SKIPPED_NO_PHONE' },
+          })
+          .catch(() => {
+            /* سباق نادر — الصف الفريد موجود أصلاً */
           });
-          continue;
-        }
+        continue;
+      }
+
+      // رسالةٌ فعلية: واحدةٌ في كلِّ دورة، ولا تُرسَل قبل انقضاء الفاصل منذ سابقتها.
+      // وما بقي من الدفعة يبقى بلا سجل، فتلتقطه الدورةُ التالية بدوره.
+      if (Date.now() - (this.lastAttemptAt ?? 0) < this.minGapMs) break;
+
+      try {
+        // يُحتسب الفاصلُ من لحظةِ المحاولة لا من نجاحها: المحاولةُ الفاشلة نداءٌ
+        // وصل واتساب أيضاً، فتُباعَد عمّا بعدها كما تُباعَد الناجحة.
+        this.lastAttemptAt = Date.now();
+
         const text = [n.titleAr, n.messageAr].filter(Boolean).join('\n');
         await this.baileys.sendText(phone, text);
         await this.prisma.whatsAppLog.create({
@@ -102,6 +142,10 @@ export class NotificationWatcherCron {
             /* سباق نادر (دورتين بنفس الوقت) — تجاهل، الصف الفريد موجود أصلاً */
           });
       }
+
+      // رسالةٌ واحدةٌ في كلِّ دورة. والباقي ينتظر دورَه — وهو عينُ المقصود:
+      // طابورٌ متباعِد، لا دفعةٌ متلاحقة.
+      break;
     }
   }
 }

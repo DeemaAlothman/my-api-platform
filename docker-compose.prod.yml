@@ -441,6 +441,8 @@ services:
     environment:
       DATABASE_URL: postgresql://${DB_USER:-postgres}:${DB_PASSWORD:-changeme_in_production}@postgres:5432/${DB_NAME:-platform}?schema=whatsapp
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-change_this_secret_in_production}
+      # أقل فاصل بالثواني بين رسالة وأخرى — الرسائل تُرسَل بطابور لا دفعة واحدة
+      WHATSAPP_MIN_GAP_SECONDS: ${WHATSAPP_MIN_GAP_SECONDS:-60}
       NODE_ENV: production
     volumes:
       - whatsapp_session:/app/wa-auth
