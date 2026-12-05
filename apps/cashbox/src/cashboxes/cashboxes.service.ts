@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateCashBoxDto, UpdateCashBoxDto } from './dto/cashbox.dto';
 
@@ -81,6 +81,69 @@ export class CashBoxesService {
       cashBoxId,
     );
     return rows[0]?.userId ?? null;
+  }
+
+  /** معرِّفُ موظفِ المستخدم — الصناديقُ مُسنَدةٌ بمعرِّف موظف لا بمعرِّف مستخدم. */
+  private async employeeIdOfUser(userId: string): Promise<string | null> {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id FROM users.employees
+       WHERE "userId" = $1 AND "deletedAt" IS NULL
+       LIMIT 1`,
+      userId,
+    );
+    return rows[0]?.id ?? null;
+  }
+
+  /**
+   * صناديقُ المستخدم الحالي — ما هو أمينُها، بنفس شكل `list()` وترتيبِها تماماً.
+   *
+   * ومن ليس أميناً لشيء تُرَدّ له مصفوفةٌ فارغة، لا خطأ: ألّا يكون لك صندوقٌ
+   * حالةٌ صحيحةٌ لا عُطل.
+   */
+  async listMine(userId: string) {
+    const employeeId = await this.employeeIdOfUser(userId);
+    if (!employeeId) return [];
+
+    return this.prisma.cashBox.findMany({
+      where: { custodianEmployeeId: employeeId },
+      orderBy: [{ type: 'asc' }, { name: 'asc' }],
+    });
+  }
+
+  /**
+   * يَحرُس قراءةَ صندوقٍ بعينه حين تكون الصلاحيةُ «صندوقي» لا غير.
+   *
+   * من معه الصلاحيةُ العامة يمرّ كما كان حرفياً — لا يتغيّر له شيء. وإنما يُفحَص
+   * من لا يملك إلا «صندوقي»: فلا يُقرِئُه إلا صندوقاً هو أمينُه.
+   *
+   * وطلبُ قائمةٍ بلا تحديدِ صندوق يُرَدّ عليه وحدَه، لأن القائمةَ بلا فلترةٍ تَعرض
+   * الصناديقَ كلَّها — وهو عينُ ما تمنعه صلاحيتُه.
+   *
+   * وصندوقٌ غيرُ موجودٍ يُرَدّ بـ403 لا بـ404، فلا يُستدَلُّ بالرسالة على وجود
+   * صناديقَ ليست له.
+   */
+  async assertCanReadBox(
+    user: { userId?: string; permissions?: string[] } | undefined,
+    cashBoxId: string | undefined,
+    generalPermission: string,
+  ): Promise<void> {
+    const permissions = user?.permissions ?? [];
+    if (permissions.includes(generalPermission)) return;
+
+    if (!cashBoxId) {
+      throw new ForbiddenException({
+        code: 'CASHBOX_SCOPE_REQUIRED',
+        message: 'يجب تحديد الصندوق — صلاحيتك تشمل صندوقك وحده',
+      });
+    }
+
+    const custodianUserId = await this.custodianUserId(cashBoxId);
+    if (!custodianUserId || !user?.userId || custodianUserId !== user.userId) {
+      throw new ForbiddenException({
+        code: 'CASHBOX_NOT_YOURS',
+        message: 'لا تملك صلاحية الاطّلاع على هذا الصندوق',
+      });
+    }
   }
 
   async getBalance(cashBoxId: string, currencyId: string): Promise<number> {

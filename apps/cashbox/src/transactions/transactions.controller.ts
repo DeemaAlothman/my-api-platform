@@ -1,5 +1,6 @@
 import { Controller, Get, Post, Patch, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { TransactionsService } from './transactions.service';
+import { CashBoxesService } from '../cashboxes/cashboxes.service';
 import { DisbursementDto, ReceiptDto, HandoverDto, RefillDto, DepositDto, RejectDto, ListTransactionsQueryDto } from './dto/transaction.dto';
 import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard } from '@shared';
@@ -10,11 +11,17 @@ import { PERMISSIONS } from '@shared/constants/permissions.constants';
 @Controller('cashbox/transactions')
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 export class TransactionsController {
-  constructor(private readonly service: TransactionsService) {}
+  constructor(
+    private readonly service: TransactionsService,
+    private readonly cashBoxes: CashBoxesService,
+  ) {}
 
+  // من لا يملك إلا «صندوقي» لا يَقرأ الحركاتِ إلا مفلترةً على صندوقه هو، فطلبُها
+  // بلا `cashBoxId` يُرَدّ — وإلا لعرضت القائمةُ حركاتِ الصناديق كلِّها.
   @Get()
-  @Permission(PERMISSIONS.CASHBOX.TRANSACTIONS_READ)
-  list(@Query() query: ListTransactionsQueryDto) {
+  @Permission(PERMISSIONS.CASHBOX.TRANSACTIONS_READ, PERMISSIONS.CASHBOX.MY_BOX_READ)
+  async list(@Query() query: ListTransactionsQueryDto, @User() user: any) {
+    await this.cashBoxes.assertCanReadBox(user, query.cashBoxId, PERMISSIONS.CASHBOX.TRANSACTIONS_READ);
     return this.service.list(query);
   }
 

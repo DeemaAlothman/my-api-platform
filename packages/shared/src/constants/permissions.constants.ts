@@ -450,6 +450,7 @@ export const PERMISSIONS = {
   },
   CASHBOX: {
     BOXES_READ:        'cashbox.boxes.read',        // عرض الصناديق وأرصدتها
+    MY_BOX_READ:       'cashbox.my_box.read',        // عرض الصندوق الذي هو أمينه وحده — لا غير
     BOXES_MANAGE:      'cashbox.boxes.manage',       // إنشاء/تعديل صندوق، تعيين الرئيسي، إدارة العملات
     TRANSACTIONS_READ:   'cashbox.transactions.read',   // عرض حركات الصندوق
     TRANSACTIONS_CREATE: 'cashbox.transactions.create', // صرف/قبض/تسليم/تعبئة
