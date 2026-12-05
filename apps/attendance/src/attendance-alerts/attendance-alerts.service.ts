@@ -1,10 +1,12 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateAttendanceAlertDto } from './dto/create-attendance-alert.dto';
 import { UpdateAttendanceAlertDto } from './dto/update-attendance-alert.dto';
 
 @Injectable()
 export class AttendanceAlertsService {
+  private readonly logger = new Logger(AttendanceAlertsService.name);
+
   constructor(private prisma: PrismaService) {}
 
   private async getEmployeeNames(employeeIds: string[]) {
@@ -99,12 +101,82 @@ export class AttendanceAlertsService {
     const employeeIds = [...new Set(alerts.map((a: any) => a.employeeId))] as string[];
     const employeeMap = await this.getEmployeeNames(employeeIds);
 
+    const pendingLeaves = await this.getPendingLeaveRequestsFor(alerts as any[]);
+
     const items = alerts.map((alert: any) => ({
       ...alert,
       employee: employeeMap.get(alert.employeeId) || null,
+      ...(alert.alertType === 'ABSENT'
+        ? { pendingLeaveRequest: pendingLeaves.get(AttendanceAlertsService.leaveKey(alert)) ?? null }
+        : {}),
     }));
 
     return { items, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
+  }
+
+  private static leaveKey(alert: { employeeId: string; date: Date }): string {
+    return `${alert.employeeId}|${new Date(alert.date).toISOString().slice(0, 10)}`;
+  }
+
+  /**
+   * طلبُ الإجازة المعلَّق الذي يغطّي يومَ كلِّ تنبيه غياب — ليَعرف قارئُ التنبيه
+   * أن صاحبَه كان قد قدّم ومتى، فيُفرِّق بين من نسي ومن ينتظر البتَّ في طلبه.
+   *
+   * المعلَّقُ وحدَه: المعتمَدُ يُغلِق التنبيهَ من تلقائه، والمرفوضُ لا حجّةَ فيه.
+   *
+   * واستعلامٌ واحدٌ للصفحة كلِّها لا استعلامٌ لكلِّ تنبيه — والمطابقةُ بعده في
+   * الذاكرة. والفشلُ يُرجِع خريطةً فارغةً فيظهر الحقلُ `null`: حقلٌ مساعدٌ لا
+   * تَسقط القائمةُ كلُّها من أجله.
+   */
+  private async getPendingLeaveRequestsFor(
+    alerts: Array<{ employeeId: string; date: Date; alertType: string }>,
+  ): Promise<Map<string, { id: string; leaveTypeNameAr: string | null; createdAt: Date; status: string }>> {
+    const absent = alerts.filter((a) => a.alertType === 'ABSENT');
+    if (absent.length === 0) return new Map();
+
+    const employeeIds = [...new Set(absent.map((a) => a.employeeId))];
+    const days = absent.map((a) => new Date(a.date).toISOString().slice(0, 10)).sort();
+
+    try {
+      const rows = (await this.prisma.$queryRawUnsafe(
+        `SELECT lr."employeeId", lr.id, lt."nameAr" AS "leaveTypeNameAr", lr."createdAt",
+                lr.status::text AS status,
+                to_char(lr."startDate", 'YYYY-MM-DD') AS "startDay",
+                to_char(lr."endDate",   'YYYY-MM-DD') AS "endDay"
+         FROM leaves.leave_requests lr
+         LEFT JOIN leaves.leave_types lt ON lt.id = lr."leaveTypeId"
+         WHERE lr."employeeId" = ANY($1::text[])
+           AND lr."endDate"::date   >= $2::date
+           AND lr."startDate"::date <= $3::date
+           AND lr."deletedAt" IS NULL
+           AND lr.status IN ('PENDING_MANAGER', 'PENDING_HR')
+         ORDER BY lr."createdAt" DESC`,
+        employeeIds, days[0], days[days.length - 1],
+      )) as Array<{
+        employeeId: string; id: string; leaveTypeNameAr: string | null;
+        createdAt: Date; status: string; startDay: string; endDay: string;
+      }>;
+
+      const map = new Map<string, { id: string; leaveTypeNameAr: string | null; createdAt: Date; status: string }>();
+      for (const a of absent) {
+        const day = new Date(a.date).toISOString().slice(0, 10);
+        const hit = rows.find(
+          (r) => r.employeeId === a.employeeId && r.startDay <= day && r.endDay >= day,
+        );
+        if (hit) {
+          map.set(`${a.employeeId}|${day}`, {
+            id: hit.id,
+            leaveTypeNameAr: hit.leaveTypeNameAr,
+            createdAt: hit.createdAt,
+            status: hit.status,
+          });
+        }
+      }
+      return map;
+    } catch (err) {
+      this.logger.error(`getPendingLeaveRequestsFor failed: ${(err as any)?.message}`);
+      return new Map();
+    }
   }
 
   async findOne(id: string) {
@@ -121,10 +193,14 @@ export class AttendanceAlertsService {
     }
 
     const employeeMap = await this.getEmployeeNames([alert.employeeId]);
+    const pendingLeaves = await this.getPendingLeaveRequestsFor([alert as any]);
 
     return {
       ...alert,
       employee: employeeMap.get(alert.employeeId) || null,
+      ...(alert.alertType === 'ABSENT'
+        ? { pendingLeaveRequest: pendingLeaves.get(AttendanceAlertsService.leaveKey(alert as any)) ?? null }
+        : {}),
     };
   }
 

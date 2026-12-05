@@ -13,6 +13,25 @@ const UNPAID_ONLY_WORK_TYPES = ['PART_TIME', 'REMOTE'];
 export class LeaveRequestsService {
   constructor(private prisma: PrismaService) {}
 
+  /**
+   * تاريخُ اليوم `YYYY-MM-DD` بتوقيت الشركة.
+   *
+   * الحاويةُ تعمل بـUTC، فـ`new Date()` عندها قد تكون في يومٍ غير يومِ دمشق بين
+   * منتصف الليل والثالثة فجراً. ويُقرَأ الوقتُ المحلّي من اللحظة الزمنية عبر
+   * `Intl` فلا يَنزح الحسابُ لو تبدّلت الإزاحةُ يوماً.
+   *
+   * `hourCycle: 'h23'` غيرُ لازمٍ هنا لأننا لا نقرأ الساعة، بل التاريخَ وحده.
+   */
+  private static todayInLocalTz(): string {
+    const tz = process.env.COMPANY_TZ || 'Asia/Damascus';
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(new Date());
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  }
+
   // حساب عدد أيام الإجازة (يستثني العطل الرسمية وأيام العطلة الأسبوعية)
   private async calculateLeaveDays(
     startDate: Date,
@@ -97,6 +116,42 @@ export class LeaveRequestsService {
 
   // التحقق أن المستخدم هو المدير المباشر للموظف صاحب الطلب
   // حل تنبيهات ANOMALY_NO_STAMP وإغلاق التبريرات المعلّقة لأيام الإجازة المعتمدة بأثر رجعي
+  /**
+   * الأيامُ التي حُسِمت بتبريرٍ فعلاً ضمن مدى الطلب — بصيغة `YYYY-MM-DD`.
+   *
+   * والحسمُ يُعرَف بحالةٍ واحدة: `HR_APPROVED_WITH_DEDUCTION`. فالخصمُ من الراتب
+   * والخصمُ من الرصيد السنوي كلاهما يُخزَّن بها — واختيارُ الوجهة (`deductFrom`)
+   * حقلُ طلبٍ لا عمودٌ في القاعدة، فلا يصلح للتمييز بعد وقوعه.
+   *
+   * أما `HR_APPROVED` بلا خصم فلا تمنع الإجازة: لم يُحسَم اليومُ بشيء، فاعتمادُ
+   * الإجازة عليه لا يُكرِّر حسماً. والمرفوضُ لا يَمنع — لم يُقبَل أصلاً.
+   */
+  private async findDaysSettledByJustification(
+    employeeId: string,
+    startDate: Date,
+    endDate: Date,
+  ): Promise<string[]> {
+    try {
+      const rows = (await this.prisma.$queryRawUnsafe(
+        `SELECT DISTINCT to_char(aa.date, 'YYYY-MM-DD') AS day
+         FROM attendance.attendance_justifications aj
+         JOIN attendance.attendance_alerts aa ON aa.id = aj."alertId"
+         WHERE aa."employeeId" = $1
+           AND aa.date >= $2::date
+           AND aa.date <= $3::date
+           AND aj.status = 'HR_APPROVED_WITH_DEDUCTION'
+         ORDER BY day`,
+        employeeId, startDate, endDate,
+      )) as Array<{ day: string }>;
+      return rows.map((r) => r.day);
+    } catch (err) {
+      // الفشلُ يعني «لا مانع» ⇒ تمضي الموافقةُ كما كانت قبل هذا الفحص، فلا
+      // يَحجب خللٌ عارضٌ عملَ الموارد البشرية.
+      console.error('[findDaysSettledByJustification] failed:', (err as any)?.message);
+      return [];
+    }
+  }
+
   private async resolveAnomalyAlertsForLeave(employeeId: string, startDate: Date, endDate: Date): Promise<void> {
     try {
       // 1) حل التنبيهات
@@ -109,7 +164,7 @@ export class LeaveRequestsService {
          WHERE "employeeId" = $1
            AND date >= $2::date
            AND date <= $3::date
-           AND "alertType" = 'ANOMALY_NO_STAMP'
+           AND "alertType" IN ('ANOMALY_NO_STAMP', 'ABSENT')
            AND status IN ('OPEN', 'ACKNOWLEDGED')`,
         employeeId,
         startDate,
@@ -117,6 +172,13 @@ export class LeaveRequestsService {
       );
 
       // 2) إغلاق أي تبريرات معلّقة مرتبطة بتلك التنبيهات (الإجازة تغطيها — لا حاجة لموافقة HR)
+      //
+      // 🔑 ولا خصمَ معه: اليومُ خُصِم من رصيد الإجازة عند الموافقة، فخصمُه مرةً
+      // أخرى بالتبرير حسمٌ مزدوجٌ عن يومٍ واحد. و`HR_APPROVED` هي الحالةُ التي لا
+      // يَتبعها حسم، بخلاف `HR_APPROVED_WITH_DEDUCTION`.
+      //
+      // والمعلَّقةُ وحدَها تُغلَق: تبريرٌ بتَّت فيه الموارد البشرية لا يُنقَض هنا —
+      // فإن كان قد خُصِم فالحسمُ وقع، ويَمنع الموافقةَ على الإجازة فحصٌ مستقل.
       await this.prisma.$queryRawUnsafe(
         `UPDATE attendance.attendance_justifications aj
          SET status = 'HR_APPROVED',
@@ -128,7 +190,7 @@ export class LeaveRequestsService {
            AND aa."employeeId" = $1
            AND aa.date >= $2::date
            AND aa.date <= $3::date
-           AND aa."alertType" = 'ANOMALY_NO_STAMP'
+           AND aa."alertType" IN ('ANOMALY_NO_STAMP', 'ABSENT')
            AND aj.status IN ('PENDING_MANAGER', 'MANAGER_APPROVED', 'PENDING_HR')`,
         employeeId,
         startDate,
@@ -436,6 +498,24 @@ export class LeaveRequestsService {
     // (موظف نسي تقديم طلبه بالوقت المطلوب). كل الشروط الأخرى — الرصيد والحد الأقصى للأيام
     // وشروط الاستحقاق — تبقى سارية كما هي.
     if (!options?.bypassNoticeWindow) {
+      // ── سياسة الإجازة السنوية: لا تُؤخَذ عن يومٍ مضى ───────────────────────
+      // «يُسمح بأخذ الإجازات السنوية قبل موعدها حصراً، أو بنفس اليوم بموافقة
+      // المدير المباشر، وإلا تتحوّل إلى تبرير».
+      //
+      // واليومُ يُحسَب **بتوقيت دمشق** لا بتوقيت الحاوية: الحاويةُ تعمل بـUTC،
+      // فبين منتصف الليل والثالثة فجراً يكون «أمسِ» عندها «اليومَ» في دمشق —
+      // فيُقبَل طلبٌ عن يومٍ مضى، وهو عينُ ما تمنعه السياسة.
+      if (leaveType.code === 'ANNUAL') {
+        const todayLocal = LeaveRequestsService.todayInLocalTz();
+        const startLocal = new Date(startDate).toISOString().slice(0, 10);
+        if (startLocal < todayLocal) {
+          throw new BadRequestException({
+            code: 'ANNUAL_LEAVE_NOT_RETROACTIVE',
+            message: 'لا تُؤخذ الإجازة السنوية عن يوم مضى — يتحوّل الغياب إلى تبرير',
+          });
+        }
+      }
+
       const today = new Date();
       today.setHours(0, 0, 0, 0);
       const start = new Date(startDate);
@@ -456,7 +536,9 @@ export class LeaveRequestsService {
       } else {
         // قاعدة 2: نافذة التقديم الخاصة بكل نوع (للإجازات ≤ 4 أيام)
         const TYPE_WINDOWS: Record<string, { maxRetroactive: number; maxAdvance?: number }> = {
-          ANNUAL:       { maxRetroactive: 7, maxAdvance: 7 },
+          // صفرٌ استرجاعيّ: السياسةُ تمنع السنويةَ عن يومٍ مضى، وقد رُدَّت أعلاه
+          // برسالةٍ تُسمّي السبب. وتُترَك هنا صفراً كيلا يتناقض الجدولُ مع السياسة.
+          ANNUAL:       { maxRetroactive: 0, maxAdvance: 7 },
           HOURLY:       { maxRetroactive: 7, maxAdvance: 7 },
           UNPAID_DAILY: { maxRetroactive: 7, maxAdvance: 7 },
           SICK:         { maxRetroactive: 7, maxAdvance: 1 },
@@ -1024,6 +1106,22 @@ export class LeaveRequestsService {
 
     if (request.status !== 'PENDING_HR') {
       throw new BadRequestException('Request is not pending HR approval');
+    }
+
+    // يومٌ حُسِم بتبريرٍ لا يُحسَم ثانيةً بإجازة. والموافقةُ تُرَدّ لا تُسكَّت: الإجازةُ
+    // تَخصم من الرصيد، والتبريرُ خَصَم من الراتب أو من الرصيد، فاجتماعُهما حسمان
+    // عن يومٍ واحد. والقرارُ لمن يراجع: إمّا يُلغي حسمَ التبرير ثم يوافق، أو يَرفض.
+    const settledDays = await this.findDaysSettledByJustification(
+      request.employeeId, request.startDate, request.endDate,
+    );
+    if (settledDays.length > 0) {
+      throw new BadRequestException({
+        code: 'DAY_ALREADY_SETTLED_BY_JUSTIFICATION',
+        message:
+          `لا يمكن اعتماد الإجازة: عولج ${settledDays.join('، ')} بتبرير عليه خصم. ` +
+          'يُلغى خصم التبرير أولاً أو يُرفض طلب الإجازة',
+        details: { settledDays },
+      });
     }
 
     const year = new Date(request.startDate).getFullYear();

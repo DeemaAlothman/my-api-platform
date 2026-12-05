@@ -210,6 +210,7 @@ export class AttendanceJustificationsService {
         descriptionAr: dto.descriptionAr,
         descriptionEn: dto.descriptionEn,
         attachmentUrl: dto.attachmentUrl,
+        leaveRequestId: dto.leaveRequestId,
         deadline,
         status: 'PENDING_MANAGER',
       },
@@ -300,7 +301,63 @@ export class AttendanceJustificationsService {
       ...record,
       statusLabelAr: this.getStatusLabelAr(record.status),
       employee: employeeMap.get(record.employeeId) || null,
+      // طلبُ الإجازة الذي احتجّ به الموظف — لتَرى الموارد البشرية أنه كان قد
+      // قدّم ومتى، فتُفرِّق بين من نسي ومن قدّم ولم يُبَتَّ في طلبه بعد.
+      leaveRequest: await this.getLeaveRequestBrief((record as any).leaveRequestId),
     };
+  }
+
+  /**
+   * بطاقةٌ مختصرةٌ عن طلب إجازة: `{ id, leaveTypeNameAr, createdAt, status }`.
+   *
+   * قراءةٌ محضة عبر الخدمات (`leaves` لها قاعدتُها، والمرجعُ بلا مفتاحٍ أجنبي)،
+   * و`null` إن لم يكن ثَمّ طلبٌ أو تعذّرت القراءة — فلا يَسقط عرضُ التبرير كلِّه
+   * من أجل حقلٍ مساعد.
+   */
+  private async getLeaveRequestBrief(leaveRequestId: string | null | undefined) {
+    if (!leaveRequestId) return null;
+    try {
+      const rows = (await this.prisma.$queryRawUnsafe(
+        `SELECT lr.id, lt."nameAr" AS "leaveTypeNameAr", lr."createdAt", lr.status::text AS status
+         FROM leaves.leave_requests lr
+         LEFT JOIN leaves.leave_types lt ON lt.id = lr."leaveTypeId"
+         WHERE lr.id = $1
+         LIMIT 1`,
+        leaveRequestId,
+      )) as Array<{ id: string; leaveTypeNameAr: string | null; createdAt: Date; status: string }>;
+      return rows[0] ?? null;
+    } catch (err) {
+      this.logger.error(`getLeaveRequestBrief failed: ${(err as any)?.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * طلبُ إجازةٍ معلَّقٌ يغطّي يومَ التنبيه — ليُعرَض على تنبيه الغياب نفسِه.
+   *
+   * المعلَّقُ وحدَه (`PENDING_MANAGER` أو `PENDING_HR`): المعتمَدُ يُغلِق التنبيهَ
+   * من تلقائه، والمرفوضُ لا حجّةَ فيه.
+   */
+  async getPendingLeaveRequestForAlert(employeeId: string, date: Date) {
+    try {
+      const rows = (await this.prisma.$queryRawUnsafe(
+        `SELECT lr.id, lt."nameAr" AS "leaveTypeNameAr", lr."createdAt", lr.status::text AS status
+         FROM leaves.leave_requests lr
+         LEFT JOIN leaves.leave_types lt ON lt.id = lr."leaveTypeId"
+         WHERE lr."employeeId" = $1
+           AND lr."startDate"::date <= $2::date
+           AND lr."endDate"::date   >= $2::date
+           AND lr."deletedAt" IS NULL
+           AND lr.status IN ('PENDING_MANAGER', 'PENDING_HR')
+         ORDER BY lr."createdAt" DESC
+         LIMIT 1`,
+        employeeId, date,
+      )) as Array<{ id: string; leaveTypeNameAr: string | null; createdAt: Date; status: string }>;
+      return rows[0] ?? null;
+    } catch (err) {
+      this.logger.error(`getPendingLeaveRequestForAlert failed: ${(err as any)?.message}`);
+      return null;
+    }
   }
 
   async findMine(employeeId: string, filters?: { status?: string; page?: number | string; limit?: number | string }) {

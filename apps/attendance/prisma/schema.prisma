@@ -314,6 +314,10 @@ model AttendanceJustification {
   deductionApplied   Boolean   @default(false)
   deductionMinutes   Int?
 
+  // طلبُ الإجازة الذي يحتجّ به الموظف — مرجعٌ خارجيٌّ لخدمة leaves بلا مفتاحٍ
+  // أجنبي، كسائر المراجع العابرة للخدمات. يُثبت أنه كان قد قدّم ومتى.
+  leaveRequestId     String?
+
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 

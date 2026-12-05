@@ -228,6 +228,10 @@ export class DailyClosureService implements OnModuleInit {
     )) as Array<{ employeeId: string; salaryLinked: boolean }>;
     const salaryLinkedMap = new Map(configRows.map(r => [r.employeeId, r.salaryLinked]));
 
+    // إجازةٌ سنويةٌ وافق عليها المديرُ المباشر ولم تَبُتَّ فيها الموارد البشرية بعد:
+    // لا يُلاحَق صاحبُها بتنبيه غيابٍ وتبرير، وقد أذِن له مديرُه فعلاً.
+    const managerApprovedAnnual = await this.getManagerApprovedAnnualForDate(workingEmployeeIds, dateStr);
+
     // فحص الأجهزة البيومترية: إذا لم تصل من الجهاز ولا بصمة طوال اليوم المعالَج → لا تنبيهات للموظفين المرتبطين به
     const offlineDeviceIds = await this.getOfflineDeviceIdsForDate(dateStr);
     const employeeDeviceMap = offlineDeviceIds.size > 0
@@ -275,7 +279,14 @@ export class DailyClosureService implements OnModuleInit {
       const isDeviceOffline = this.isEmployeeDeviceOffline(employeeId, employeeDeviceMap, offlineDeviceIds);
 
       if (!record) {
-        await this.createAbsentRecord(employeeId, dateStr, salaryLinked, isDeviceOffline);
+        // 🔑 سجلُّ الغياب يُكتَب كما هو، ويُكتَم التنبيهُ وحدَه. فلو رفضت الموارد
+        // البشرية الإجازةَ بعد ذلك بقي اليومُ غياباً على حقيقته، ولو وافقت حوَّله
+        // `createOnLeaveAttendanceRecords` إلى إجازة. وعَدُّه إجازةً من الآن كان
+        // يَمنح يوماً مدفوعاً لم يُعتمَد، ولا شيءَ يَكشفه إن رُفِض الطلب.
+        const hasManagerApprovedAnnual = managerApprovedAnnual.has(employeeId);
+        await this.createAbsentRecord(
+          employeeId, dateStr, salaryLinked, isDeviceOffline || hasManagerApprovedAnnual,
+        );
         absentCreated++;
       } else if (['ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK', 'HOLIDAY', 'WEEKEND', 'ABSENT'].includes(record.status)) {
         skipped++;
@@ -627,6 +638,43 @@ export class DailyClosureService implements OnModuleInit {
       }
     } catch (err) {
       this.logger.error(`Failed to send orphan notifications: ${(err as any)?.message}`);
+    }
+  }
+
+  /**
+   * مَن له إجازةٌ سنويةٌ في هذا اليوم وافق عليها مديرُه المباشر ولم تُبَتَّ بعد.
+   *
+   * `PENDING_HR` تعني أن المديرَ وافق وأُحيلت إلى الموارد البشرية. وهي وحدَها —
+   * `PENDING_MANAGER` لم يأذن فيها أحدٌ بعد، فيبقى صاحبُها مُلاحَقاً بالتنبيه كما
+   * تنصّ السياسة.
+   *
+   * ومقصورةٌ على `ANNUAL` قصداً: السياسةُ نصُّها في السنوية، وتعميمُها على كلِّ
+   * الأنواع توسيعٌ لم يُطلَب.
+   */
+  private async getManagerApprovedAnnualForDate(
+    employeeIds: string[],
+    dateStr: string,
+  ): Promise<Set<string>> {
+    if (employeeIds.length === 0) return new Set();
+    try {
+      const rows = (await this.prisma.$queryRawUnsafe(
+        `SELECT DISTINCT lr."employeeId"
+         FROM leaves.leave_requests lr
+         JOIN leaves.leave_types lt ON lt.id = lr."leaveTypeId"
+         WHERE lr."employeeId" = ANY($1::text[])
+           AND lr."startDate"::date <= $2::date
+           AND lr."endDate"::date   >= $2::date
+           AND lr."deletedAt" IS NULL
+           AND lt.code = 'ANNUAL'
+           AND lr.status = 'PENDING_HR'`,
+        employeeIds,
+        dateStr,
+      )) as Array<{ employeeId: string }>;
+      return new Set(rows.map((r) => r.employeeId));
+    } catch (err) {
+      // الفشلُ يعني «لا أحد» ⇒ تُرسَل التنبيهاتُ كما كانت، وهو الجانبُ الآمن
+      this.logger.error(`getManagerApprovedAnnualForDate failed: ${(err as any)?.message}`);
+      return new Set();
     }
   }
 

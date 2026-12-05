@@ -20,4 +20,9 @@ export class CreateAttendanceJustificationDto {
   @IsString()
   @IsOptional()
   attachmentUrl?: string;
+
+  /** طلبُ الإجازة الذي يحتجّ به الموظف — اختياري، ليَثبت أنه كان قد قدّم ومتى. */
+  @IsString()
+  @IsOptional()
+  leaveRequestId?: string;
 }
