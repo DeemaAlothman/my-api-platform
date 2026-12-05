@@ -111,6 +111,26 @@ export class CashBoxesService {
   }
 
   /**
+   * أسماءُ صناديقِ المستخدم وحدَها — لقوائم الاختيار ولعرضِ الاسم.
+   *
+   * ومعها المعرِّف: اسمٌ بلا معرِّفٍ لا يُبنى عليه نداءٌ تالٍ، فتُضطَرُّ الواجهةُ
+   * إلى نداءٍ ثانٍ تَطلب فيه ما كان يسعه هذا.
+   *
+   * ونفسُ مجموعةِ `listMine` وترتيبِها — لا يُسقِط المعطَّلةَ هنا ويُبقيها هناك،
+   * فاختلافُ المجموعتين بين نداءين متجاورين لَبسٌ لا فائدةَ فيه.
+   */
+  async listMineNames(userId: string) {
+    const employeeId = await this.employeeIdOfUser(userId);
+    if (!employeeId) return [];
+
+    return this.prisma.cashBox.findMany({
+      where: { custodianEmployeeId: employeeId },
+      select: { id: true, name: true },
+      orderBy: [{ type: 'asc' }, { name: 'asc' }],
+    });
+  }
+
+  /**
    * يَحرُس قراءةَ صندوقٍ بعينه حين تكون الصلاحيةُ «صندوقي» لا غير.
    *
    * من معه الصلاحيةُ العامة يمرّ كما كان حرفياً — لا يتغيّر له شيء. وإنما يُفحَص

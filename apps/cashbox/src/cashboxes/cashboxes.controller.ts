@@ -77,4 +77,12 @@ export class MyCashBoxesController {
   listMine(@User() user: any) {
     return this.service.listMine(user?.userId);
   }
+
+  // الأسماءُ وحدَها — لقوائم الاختيار. ولمن يقرأ الصناديقَ عامةً أيضاً، فصناديقُه
+  // التي هو أمينُها لا تَحتاج صلاحيةً أضيقَ ممّا يملك.
+  @Get('my-boxes/names')
+  @Permission(PERMISSIONS.CASHBOX.MY_BOX_READ, PERMISSIONS.CASHBOX.BOXES_READ)
+  listMineNames(@User() user: any) {
+    return this.service.listMineNames(user?.userId);
+  }
 }
