@@ -136,15 +136,26 @@ export class BaileysClientService implements OnModuleInit {
   // فصل الرقم الحالي ومسح جلسته — بيحتاج مسح QR جديد بعدها. ما بيلمس أي بيانات
   // بقاعدة البيانات، بس ملفات جلسة واتساب المحلية (wa-auth)
   async logout(): Promise<void> {
+    const old = this.sock;
     try {
-      await this.sock?.logout();
+      await old?.logout();
     } catch {
       /* تجاهل — الهدف الأساسي مسح الجلسة المحلية بكل الأحوال */
     }
+    // الاتصال القديم لا يعيد وصل نفسه بعد الخروج، فلا يتزامن اتصالان
+    try { old?.ev?.removeAllListeners?.('connection.update'); } catch { /* تجاهل */ }
     this.connected = false;
     this.currentQrDataUrl = null;
-    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
-    await this.connect();
+    try {
+      // يُمسح محتوى المجلد لا المجلد نفسه: هو نقطة ربط volume بالحاوية، وحذفها
+      // يرمي EBUSY — فكان الزر يرجع 500 ويتوقف قبل إنشاء QR جديد.
+      fs.mkdirSync(AUTH_DIR, { recursive: true });
+      for (const entry of fs.readdirSync(AUTH_DIR)) {
+        fs.rmSync(path.join(AUTH_DIR, entry), { recursive: true, force: true });
+      }
+    } finally {
+      // QR جديد بكل الأحوال، حتى لو تعذّر مسح ملف ما
+      await this.connect();
+    }
   }
 }
