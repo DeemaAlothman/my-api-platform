@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
 export type ApproverRole = 'FINANCE_OFFICER' | 'CEO' | 'REQUESTER' | 'ACCOUNTANT';
@@ -48,6 +48,11 @@ export const LAST_STEP_ORDER = APPROVAL_CHAIN[APPROVAL_CHAIN.length - 1].stepOrd
 
 @Injectable()
 export class ApprovalChainService {
+  // استعلامُ الأهليةِ فشلُه يُرجِع «لا أحد»، و«لا أحد» يُقرَأ منصباً فاضياً لا
+  // عُطلاً — فالمسارُ يَقف ولا يَشكو. فيُكتَب كلُّ فشلٍ هنا بنصِّه: من يَفتح
+  // سجلَّ الخدمة يَجد السببَ مكتوباً، لا يُخمِّنه.
+  private readonly logger = new Logger(ApprovalChainService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   roleLabel(role: ApproverRole | string): string {
@@ -69,7 +74,10 @@ export class ApprovalChainService {
        JOIN users.permissions p       ON p.id = rp."permissionId"
        WHERE p.name = $1 AND u."deletedAt" IS NULL`,
       permission,
-    ).catch(() => [] as Array<{ id: string }>);
+    ).catch((e) => {
+      this.logger.error(`فشل استعلام أصحاب الصلاحية ${permission}: ${e?.message ?? e}`);
+      return [] as Array<{ id: string }>;
+    });
     return rows.map((r) => r.id);
   }
 
@@ -78,7 +86,18 @@ export class ApprovalChainService {
    * للمستخدم، ومن لا حسابَ له لا يُشعَر ولا يُوقِّع.
    *
    * ويُستثنى المنتهيةُ خدمتُهم والموقوفون والمعطَّلون — توقيعُهم ليس توقيعَ
-   * المنصب. ومن هو في إجازةٍ يبقى شاغلَ منصبه: حجبُه يُوقِف المسارَ أسبوعاً.
+   * المنصب.
+   *
+   * والاستثناءُ بالاسم لا بالقائمة البيضاء، و`::text` لا مقارنةً بالنوع: النوعُ
+   * في قاعدة البيانات أربعُ قيمٍ فقط ('ACTIVE','INACTIVE','SUSPENDED',
+   * 'TERMINATED')، وملفُّ المخطَّط يَذكُر خامسةً لم يُضِفها ترحيلٌ قطّ. فمقارنةُ
+   * قيمةٍ ليست في النوع تَرفع خطأً يَبتلعه `catch` فيَرجع فارغاً — فيَقف المسارُ
+   * عند أولِ خطوةٍ ويُقال إن المنصبَ فاضٍ وهو مشغول. والقالبُ إلى نصٍّ يَجعلها
+   * مقارنةَ نصٍّ بنصٍّ لا يَفحصها المحرِّك، فلا تَنكسر وإن تبدَّل النوعُ يوماً.
+   *
+   * والاستثناءُ بالاسم كذلك يَجعل أيَّ حالةٍ تُستحدَث لاحقاً (كإجازةٍ) مؤهَّلةً
+   * بالأصل: من في إجازةٍ يبقى شاغلَ منصبه، وحجبُه يَحبِس المالَ أسبوعاً بلا
+   * سببٍ ظاهرٍ لأحد.
    */
   private async usersWithJobTitleCode(code: string): Promise<string[]> {
     const rows = await this.prisma.$queryRawUnsafe<Array<{ userId: string }>>(
@@ -89,9 +108,12 @@ export class ApprovalChainService {
        WHERE jt.code = $1
          AND e."deletedAt" IS NULL
          AND e."userId" IS NOT NULL
-         AND e."employmentStatus" IN ('ACTIVE', 'ON_LEAVE')`,
+         AND e."employmentStatus"::text NOT IN ('TERMINATED', 'INACTIVE', 'SUSPENDED')`,
       code,
-    ).catch(() => [] as Array<{ userId: string }>);
+    ).catch((e) => {
+      this.logger.error(`فشل استعلام شاغلي المسمى ${code}: ${e?.message ?? e}`);
+      return [] as Array<{ userId: string }>;
+    });
     return rows.map((r) => r.userId).filter(Boolean);
   }
 
