@@ -18,6 +18,25 @@ export class CashBoxesController {
     return this.service.list();
   }
 
+  // 🔴 قبل `:id` ضرورةً: المسارُ يُطابَق بترتيب التعريف، فلو تأخَّر لالتقطته `:id`
+  // وصار «names» معرِّفَ صندوق.
+  //
+  // ومفتوحٌ لكلِّ من يُسجِّل حركةً أو جرداً أو يقرؤهما: الاسمُ والنوعُ والتفعيلُ
+  // مرجعٌ تَحتاجه نوافذُهم، وحَجبُه خلف قراءة الصناديق كان يُعطِّل نافذةً يملك
+  // صاحبُها حقَّ فتحِها.
+  @Get('names')
+  @Permission(
+    PERMISSIONS.CASHBOX.BOXES_READ,
+    PERMISSIONS.CASHBOX.TRANSACTIONS_READ,
+    PERMISSIONS.CASHBOX.TRANSACTIONS_CREATE,
+    PERMISSIONS.CASHBOX.TRANSACTIONS_DEPOSIT,
+    PERMISSIONS.CASHBOX.COUNTS_READ,
+    PERMISSIONS.CASHBOX.COUNTS_CREATE,
+  )
+  listNames() {
+    return this.service.listNames();
+  }
+
   @Get(':id')
   @Permission(PERMISSIONS.CASHBOX.BOXES_READ, PERMISSIONS.CASHBOX.MY_BOX_READ)
   async findOne(@Param('id') id: string, @User() user: any) {
