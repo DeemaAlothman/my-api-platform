@@ -3,6 +3,7 @@ import bcrypt from 'bcrypt';
 import { PrismaService } from '../prisma/prisma.service';
 import { ErpClientService } from '../integrations/erp-client.service';
 import { CreateAccountDto, UpdateAccountDto, ListAccountsQueryDto, AutoCreateAccountDto } from './dto/account.dto';
+import { findAccountsByUsername } from '../common/username';
 
 const AUTO_ACCOUNT_PASSWORD = '00000000';
 
@@ -25,14 +26,16 @@ export class AccountsService {
       throw new ConflictException({ code: 'PATIENT_ACCOUNT_EXISTS', message: 'يوجد حساب تطبيق مسبقاً لهذا المريض' });
     }
 
-    const usernameTaken = await this.prisma.patientAccount.findFirst({ where: { username: dto.username } });
-    if (usernameTaken) throw new ConflictException({ code: 'USERNAME_TAKEN', message: 'اسم المستخدم مستخدم مسبقاً' });
+    if (await this.isUsernameTaken(dto.username)) {
+      throw new ConflictException({ code: 'USERNAME_TAKEN', message: 'اسم المستخدم مستخدم مسبقاً' });
+    }
 
     const passwordHash = await bcrypt.hash(dto.password, 10);
     return this.prisma.patientAccount.create({
       data: {
         erpPatientId: dto.erpPatientId,
-        username: dto.username,
+        // مسافات الأطراف تُقصّ والمتكررة تُدمج — لا يُخزَّن اسمٌ يستحيل كتابته
+        username: dto.username.replace(/\s+/g, ' ').trim(),
         passwordHash,
         createdSource: 'DASHBOARD',
         createdByUserId,
@@ -41,7 +44,16 @@ export class AccountsService {
     });
   }
 
-  // إنشاء تلقائي (خدمة-لخدمة) عند تحويل حالة إلى علاج فيزيائي — اسم مستخدم = اسم المريض، كلمة سر ثابتة 00000000
+  // مستخدَم إن طابق حرفياً أو بعد التوحيد — وإلا تعارض اسمان عند الدخول المتسامح
+  private async isUsernameTaken(username: string): Promise<boolean> {
+    const exact = await this.prisma.patientAccount.findFirst({ where: { username } });
+    if (exact) return true;
+    return (await findAccountsByUsername(this.prisma as any, username)).length > 0;
+  }
+
+  // إنشاء تلقائي (خدمة-لخدمة) عند تحويل حالة إلى علاج فيزيائي — اسم المستخدم = رقم ملف المريض
+  // (مثل P-2026-0567): فريد وسهل الكتابة على الجوال. كان اسمَ المريض العربي، وكثير من
+  // الأسماء فيها مسافتان أو أكثر فكان الدخول يفشل. كلمة السر الأولية ثابتة 00000000.
   // إن كان للمريض حساب أصلاً (بأي مصدر)، لا يُنشأ حساب ثانٍ — العملية idempotent بأمان
   async autoCreateFromConversion(dto: AutoCreateAccountDto) {
     const existingAccount = await this.prisma.patientAccount.findFirst({
@@ -49,10 +61,11 @@ export class AccountsService {
     });
     if (existingAccount) return existingAccount;
 
-    const baseUsername = `${dto.firstName} ${dto.lastName}`.trim();
-    const usernameTaken = await this.prisma.patientAccount.findFirst({ where: { username: baseUsername } });
-    // تعارض بالاسم (مريض آخر بنفس الاسم) → نميّز باسم المستخدم عبر إلحاق رقم الملف الفريد
-    const username = usernameTaken && dto.patientNumber ? `${baseUsername}-${dto.patientNumber}` : baseUsername;
+    // بلا رقم ملف (حالة نادرة) يُستعمل الاسم بعد دمج المسافات
+    const baseUsername = dto.patientNumber?.trim()
+      || `${dto.firstName} ${dto.lastName}`.replace(/\s+/g, ' ').trim();
+    let username = baseUsername;
+    for (let i = 2; await this.isUsernameTaken(username); i++) username = `${baseUsername}-${i}`;
 
     const passwordHash = await bcrypt.hash(AUTO_ACCOUNT_PASSWORD, 10);
     return this.prisma.patientAccount.create({
@@ -133,6 +146,16 @@ export class AccountsService {
     const data: any = {};
     if (dto.status) data.status = dto.status;
     if (dto.password) data.passwordHash = await bcrypt.hash(dto.password, 10);
-    return this.prisma.patientAccount.update({ where: { id }, data });
+    const updated = await this.prisma.patientAccount.update({ where: { id }, data });
+
+    // تغيير كلمة السر أو إيقاف الحساب ← إبطال كل جلسات المريض (refresh tokens)، فيُطلب
+    // منه الدخول من جديد. رمز الوصول الحالي ينتهي وحده بانتهاء صلاحيته القصيرة.
+    if (dto.password || (dto.status && dto.status !== 'ACTIVE')) {
+      await this.prisma.patientRefreshToken.updateMany({
+        where: { patientAccountId: id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+    }
+    return updated;
   }
 }

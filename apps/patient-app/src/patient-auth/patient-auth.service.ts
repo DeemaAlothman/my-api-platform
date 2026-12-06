@@ -7,6 +7,7 @@ import { ErpClientService } from '../integrations/erp-client.service';
 import { RegisterPatientDto } from './dto/register.dto';
 import { LoginPatientDto } from './dto/login.dto';
 import { PATIENT_ACCESS_TTL_SECONDS, PATIENT_REFRESH_TTL_DAYS } from './tokens';
+import { findAccountsByUsername } from '../common/username';
 
 @Injectable()
 export class PatientAuthService {
@@ -65,7 +66,10 @@ export class PatientAuthService {
       throw new ConflictException({ code: 'PATIENT_ACCOUNT_EXISTS', message: 'يوجد حساب تطبيق مسبقاً لهذا المريض' });
     }
 
-    const usernameTaken = await this.prisma.patientAccount.findFirst({ where: { username: dto.username } });
+    // مستخدَم إن طابق حرفياً أو بعد التوحيد — وإلا تعارض اسمان عند الدخول المتسامح
+    const usernameTaken =
+      (await this.prisma.patientAccount.findFirst({ where: { username: dto.username } })) ||
+      (await findAccountsByUsername(this.prisma as any, dto.username)).length > 0;
     if (usernameTaken) {
       throw new ConflictException({ code: 'USERNAME_TAKEN', message: 'اسم المستخدم مستخدم مسبقاً' });
     }
@@ -86,13 +90,13 @@ export class PatientAuthService {
   }
 
   async login(dto: LoginPatientDto) {
-    const account = await this.prisma.patientAccount.findFirst({
-      where: { username: dto.username, deletedAt: null },
-    });
+    // مطابقة متسامحة: مسافات زائدة، ى/ي، ة/ه، الهمزات، محارف غير مرئية — دون تعديل المخزَّن
+    const candidates = await findAccountsByUsername(this.prisma as any, dto.username);
+    let account: (typeof candidates)[number] | null = null;
+    for (const c of candidates) {
+      if (await bcrypt.compare(dto.password, c.passwordHash)) { account = c; break; }
+    }
     if (!account) throw new UnauthorizedException({ code: 'INVALID_CREDENTIALS', message: 'بيانات الدخول غير صحيحة' });
-
-    const ok = await bcrypt.compare(dto.password, account.passwordHash);
-    if (!ok) throw new UnauthorizedException({ code: 'INVALID_CREDENTIALS', message: 'بيانات الدخول غير صحيحة' });
 
     if (account.status !== 'ACTIVE') {
       throw new UnauthorizedException({ code: 'PATIENT_ACCOUNT_INACTIVE', message: 'الحساب غير نشط' });
