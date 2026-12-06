@@ -1,7 +1,8 @@
-import { Controller, Get, Post, Body, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Body, Param, UseGuards } from '@nestjs/common';
 import { CurrenciesService } from './currencies.service';
-import { CreateCurrencyDto } from './dto/currency.dto';
+import { CreateCurrencyDto, UpdateCurrencyDto } from './dto/currency.dto';
 import { JwtAuthGuard } from '@shared/auth';
+import { User } from '@shared/auth/decorators/current-user.decorator';
 import { PermissionsGuard } from '@shared';
 import { Permission } from '@shared';
 import { PERMISSIONS } from '@shared/constants/permissions.constants';
@@ -28,5 +29,12 @@ export class CurrenciesController {
   @Permission(PERMISSIONS.CASHBOX.BOXES_MANAGE)
   create(@Body() dto: CreateCurrencyDto) {
     return this.service.createCurrency(dto.code, dto.name);
+  }
+
+  // حدُّ موافقة المدير التنفيذي لهذه العملة. `null` يرفع الحدّ.
+  @Patch(':id')
+  @Permission(PERMISSIONS.CASHBOX.BOXES_MANAGE)
+  update(@Param('id') id: string, @Body() dto: UpdateCurrencyDto, @User() user: any) {
+    return this.service.setCeoApprovalThreshold(id, dto.ceoApprovalThreshold ?? null, user?.userId);
   }
 }

@@ -21,6 +21,10 @@ model Currency {
   code String @unique // SYP, USD, ...
   name String
 
+  // حدُّ موافقة المدير التنفيذي على الصرف بهذه العملة. `null` = لا حدَّ، فيبقى
+  // السلوكُ كما كان قبل الحقل. ولكلِّ عملةٍ حدُّها: مئةُ دولارٍ ليست مئةَ ليرة.
+  ceoApprovalThreshold Decimal? @db.Decimal(18, 4)
+
   transactions CashTransaction[]
   counts       CashCount[]
 
@@ -110,6 +114,14 @@ model CashTransaction {
   currency   Currency @relation(fields: [currencyId], references: [id])
 
   reason String? @db.Text // سبب الصرف أو القبض
+
+  // مرفقٌ اختياريٌّ على أي حركة — وصلٌ أو فاتورةٌ أو صورةُ إذن. غيابُه لا يَمنع
+  // الحفظ: كثيرٌ من الحركات لا ورقةَ لها.
+  attachmentUrl String? @db.Text
+
+  // مصروفٌ عامٌّ: صرفٌ لا موظفَ له ولا عميل. ثالثُ وجهاتِ الصرف، وواحدةٌ منها
+  // بالضبط تُملأ في كل أمر صرف.
+  isGeneralExpense Boolean @default(false)
 
   // أمر الصرف: لمين. أمر القبض: من مريض أو زبون — بالضبط واحد منهم
   targetEmployeeId String? // مرجع خارجي لخدمة users — بلا FK

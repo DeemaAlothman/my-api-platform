@@ -213,6 +213,7 @@ export class TransactionsService {
         amount: dto.amount,
         currencyId: dto.currencyId,
         reason: dto.reason,
+        attachmentUrl: dto.attachmentUrl ?? null,
         createdByUserId: userId,
         status: 'COMPLETED',
         balanceBefore: before,
@@ -224,7 +225,44 @@ export class TransactionsService {
   // أمر صرف — لموظف، بسبب. بيرفض لو بيخلي رصيد الصندوق بهالعملة سالب.
   // ومع طلبِ موافقةِ المدير التنفيذي يُسجَّل طلباً بلا خصم، ويُفحَص الرصيدُ
   // هنا ومرةً أخرى عند الموافقة، فما بينهما قد يُصرَف غيرُه.
+  /**
+   * حدُّ موافقة المدير التنفيذي لهذه العملة، أو `null` إن لم يُحدَّد.
+   *
+   * ولكلِّ عملةٍ حدُّها: مئةٌ بعملةٍ ليست مئةً بأخرى، وحدٌّ واحدٌ لكلِّها يُلزِم
+   * الموافقةَ على مبالغَ تافهةٍ أو يُمرِّر كبيرةً بلا نظر.
+   */
+  private async ceoThresholdFor(currencyId: string): Promise<number | null> {
+    const cur = await this.prisma.currency.findUnique({
+      where: { id: currencyId },
+      select: { ceoApprovalThreshold: true },
+    });
+    const raw = cur?.ceoApprovalThreshold;
+    return raw === null || raw === undefined ? null : Number(raw);
+  }
+
   async disbursement(dto: DisbursementDto, userId: string) {
+    // وجهةُ الصرف واحدةٌ بالضبط: موظفٌ أو عميلٌ أو مصروفٌ عام. وتُذكَر الوجهاتُ
+    // المرسَلةُ في الرسالة، فيَعرف المُرسِلُ ما أرسله بدل أن يُخمِّن.
+    const targets = [
+      dto.targetEmployeeId ? 'targetEmployeeId' : null,
+      dto.customerId ? 'customerId' : null,
+      dto.isGeneralExpense ? 'isGeneralExpense' : null,
+    ].filter(Boolean) as string[];
+
+    if (targets.length === 0) {
+      throw new BadRequestException({
+        code: 'DISBURSEMENT_TARGET_REQUIRED',
+        message: 'يجب تحديد وجهة الصرف: موظف (targetEmployeeId) أو عميل (customerId) أو مصروف عام (isGeneralExpense)',
+      });
+    }
+    if (targets.length > 1) {
+      throw new BadRequestException({
+        code: 'DISBURSEMENT_TARGET_AMBIGUOUS',
+        message: `لا يُقبل أكثر من وجهة صرف واحدة — أُرسل: ${targets.join('، ')}`,
+        details: { sent: targets },
+      });
+    }
+
     const box = await this.assertBoxActive(dto.cashBoxId);
     const balance = await this.cashBoxes.getBalance(dto.cashBoxId, dto.currencyId);
     if (balance < dto.amount) {
@@ -233,7 +271,14 @@ export class TransactionsService {
         message: `رصيد الصندوق الحالي (${balance}) أقل من مبلغ الصرف المطلوب`,
       });
     }
-    const status: TxStatus = dto.requiresCeoApproval ? 'PENDING_CEO_APPROVAL' : 'COMPLETED';
+
+    // الحدُّ يُلزِم الموافقةَ ولو لم تُطلَب — وهو عينُ الغرض منه. وطلبُ الموظف
+    // يُلزِمها دونه. والحدُّ `null` يُبقي السلوكَ كما كان قبل الحقل.
+    const threshold = await this.ceoThresholdFor(dto.currencyId);
+    const overThreshold = threshold !== null && dto.amount >= threshold;
+    const status: TxStatus =
+      dto.requiresCeoApproval || overThreshold ? 'PENDING_CEO_APPROVAL' : 'COMPLETED';
+
     const created = await this.createTx({
       data: {
         cashBoxId: dto.cashBoxId,
@@ -241,7 +286,10 @@ export class TransactionsService {
         amount: dto.amount,
         currencyId: dto.currencyId,
         reason: dto.reason,
-        targetEmployeeId: dto.targetEmployeeId,
+        targetEmployeeId: dto.targetEmployeeId ?? null,
+        customerId: dto.customerId ?? null,
+        isGeneralExpense: !!dto.isGeneralExpense,
+        attachmentUrl: dto.attachmentUrl ?? null,
         createdByUserId: userId,
         status,
         // طلبٌ ينتظر البتَّ فيه لم يَمَسَّ رصيداً، فلا لقطةَ له حتى يُوافَق عليه
@@ -295,6 +343,7 @@ export class TransactionsService {
         amount: dto.amount,
         currencyId: dto.currencyId,
         reason: dto.reason,
+        attachmentUrl: dto.attachmentUrl ?? null,
         patientId: dto.patientId ?? null,
         customerId: dto.customerId ?? null,
         createdByUserId: userId,
@@ -339,6 +388,7 @@ export class TransactionsService {
         amount: dto.amount,
         currencyId: dto.currencyId,
         reason: dto.reason,
+        attachmentUrl: dto.attachmentUrl ?? null,
         createdByUserId: userId,
         status,
         balanceBefore: balance,
@@ -382,6 +432,7 @@ export class TransactionsService {
         amount: dto.amount,
         currencyId: dto.currencyId,
         reason: dto.reason,
+        attachmentUrl: dto.attachmentUrl ?? null,
         createdByUserId: userId,
         status,
         counterpartBalanceBefore: mainBalance,
@@ -683,11 +734,16 @@ export class TransactionsService {
     return range;
   }
 
-  async list(query: ListTransactionsQueryDto) {
+  async list(query: ListTransactionsQueryDto, viewer?: { permissions?: string[] }) {
     const page = Math.max(1, query.page || 1);
     const limit = Math.min(100, Math.max(1, query.limit || 20));
     const where: any = {};
     if (query.cashBoxId) where.OR = [{ cashBoxId: query.cashBoxId }, { relatedCashBoxId: query.cashBoxId }];
+    // جزءٌ من السبب لا مطابقةٌ تامّة: السببُ جملةٌ يَكتبها الناسُ بصيغٍ شتّى،
+    // فالمطابقةُ التامّة لا تُخرِج شيئاً. وبلا تمييزِ حالةِ الأحرف.
+    if (query.reason && query.reason.trim()) {
+      where.reason = { contains: query.reason.trim(), mode: 'insensitive' };
+    }
     if (query.transactionType) where.transactionType = query.transactionType;
     if (query.status) where.status = query.status;
     // المرجعُ يُنقَل بالكلام فيُكتَب بحالةِ أحرفٍ مختلفة، ويُذكَر جزؤه الأخير وحدَه
@@ -707,8 +763,16 @@ export class TransactionsService {
       }),
       this.prisma.cashTransaction.count({ where }),
     ]);
+    // رصيدُ الطرف المقابل رصيدُ صندوقٍ آخر. فأمينُ الفرعيِّ يرى حركتَه ولا يرى
+    // ما في الرئيسي قبلها وبعدها — وذلك ما تحجبه صلاحيةُ قراءة الصناديق.
+    const named = await this.withActorNames(items);
+    const maySeeOtherBoxes = (viewer?.permissions ?? []).includes('cashbox.boxes.read');
+    const visible = maySeeOtherBoxes
+      ? named
+      : named.map((t: any) => ({ ...t, counterpartBalanceBefore: null, counterpartBalanceAfter: null }));
+
     return {
-      items: await this.withActorNames(items),
+      items: visible,
       page, limit, total,
       totalPages: Math.max(1, Math.ceil(total / limit)),
     };

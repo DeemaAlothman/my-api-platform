@@ -22,7 +22,7 @@ export class TransactionsController {
   @Permission(PERMISSIONS.CASHBOX.TRANSACTIONS_READ, PERMISSIONS.CASHBOX.MY_BOX_READ)
   async list(@Query() query: ListTransactionsQueryDto, @User() user: any) {
     await this.cashBoxes.assertCanReadBox(user, query.cashBoxId, PERMISSIONS.CASHBOX.TRANSACTIONS_READ);
-    return this.service.list(query);
+    return this.service.list(query, user);
   }
 
   @Post('deposit')
