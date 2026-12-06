@@ -687,10 +687,26 @@ export class TransactionsService {
       ).catch(() => [] as Array<{ userId: string; name: string | null }>);
       nameByUserId = new Map(found.filter((f) => f.name?.trim()).map((f) => [f.userId, f.name!.trim()]));
     }
+    // اسمُ العميل مع الحركة: `customerId` وحدَه معرِّفٌ لا يُقرَأ، فتَضطرّ الواجهةُ
+    // إلى نداءٍ لكلِّ سطر. ويُحلّ للصرف والقبض جميعاً — المعرِّفُ هو هو فيهما.
+    const customerIds = [...new Set(rows.map((r: any) => r.customerId).filter(Boolean))] as string[];
+    let nameByCustomerId = new Map<string, string>();
+    if (customerIds.length) {
+      const found = await this.prisma.$queryRawUnsafe<Array<{ id: string; name: string | null }>>(
+        `SELECT id, name FROM referrals.customers
+         WHERE id = ANY($1::text[]) AND "deletedAt" IS NULL`,
+        customerIds,
+      ).catch(() => [] as Array<{ id: string; name: string | null }>);
+      nameByCustomerId = new Map(found.filter((f) => f.name?.trim()).map((f) => [f.id, f.name!.trim()]));
+    }
+
     return rows.map((r) => ({
       ...r,
       requestedByName: nameByUserId.get(r.createdByUserId) ?? null,
       decidedByName: r.decidedByUserId ? nameByUserId.get(r.decidedByUserId) ?? null : null,
+      customer: (r as any).customerId
+        ? { id: (r as any).customerId, name: nameByCustomerId.get((r as any).customerId) ?? null }
+        : null,
     }));
   }
 
