@@ -2,10 +2,13 @@ import { Injectable, NotFoundException, BadRequestException, ForbiddenException 
 import { PrismaService } from '../prisma/prisma.service';
 import { CashBoxesService } from '../cashboxes/cashboxes.service';
 import { DisbursementDto, ReceiptDto, HandoverDto, RefillDto, DepositDto, ListTransactionsQueryDto } from './dto/transaction.dto';
+import {
+  ApprovalChainService, ApprovalKind, ApproverRole,
+  APPROVAL_CHAIN, LAST_STEP_ORDER,
+} from './approval-chain.service';
 
 type TxStatus = 'COMPLETED' | 'PENDING_CEO_APPROVAL' | 'PENDING_RECEIPT' | 'REJECTED' | 'CANCELLED';
 
-const CEO_APPROVE_PERMISSION = 'cashbox.ceo-approve';
 // الصلاحيةُ الإدارية القائمة تُغني عن استحداثِ قريبةٍ منها، وبها يُؤكَّد الاستلامُ
 // نيابةً عن صاحب صندوقٍ غائب
 const ADMIN_PERMISSION = 'cashbox.boxes.manage';
@@ -15,6 +18,7 @@ export class TransactionsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly cashBoxes: CashBoxesService,
+    private readonly chain: ApprovalChainService,
   ) {}
 
   private async getMainBox() {
@@ -66,6 +70,10 @@ export class TransactionsService {
       transactionId: t.id,
       referenceNumber: t.referenceNumber ?? null,
       link: `/cashbox/transactions?search=${encodeURIComponent(t.referenceNumber ?? t.id)}`,
+      // صفحةُ الأمر نفسِه، لِمن يَنقُر الإشعارَ فيَقع على ما ينتظره لا على قائمةٍ
+      // مفلترةٍ يَبحث فيها. ويُزاد ولا يُبدَّل `link`: إشعاراتٌ مُرسَلةٌ قبلَه
+      // تَحمل الشكلَ القديم، وواجهةٌ لم تَبنِ الصفحةَ بعد تبقى عاملةً على الأول.
+      detailLink: `/cashbox/transactions/${t.id}`,
     };
   }
 
@@ -82,18 +90,10 @@ export class TransactionsService {
     await this.insertNotif(userId, this.notifData(t, type), titleAr, messageAr + ref);
   }
 
+  // مصدرُ الاستعلام واحدٌ في خدمة المسار، فلا تَتفرَّع نسختان منه تَتخلَّف
+  // إحداهما عن الأخرى عند أيِّ تعديلٍ على شكلِ جداولِ الأدوار
   private async usersWithPermission(permission: string): Promise<string[]> {
-    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
-      `SELECT DISTINCT u.id
-       FROM users.users u
-       JOIN users.user_roles ur       ON ur."userId" = u.id
-       JOIN users.role_permissions rp ON rp."roleId" = ur."roleId"
-       JOIN users.roles r             ON r.id = ur."roleId" AND r."deletedAt" IS NULL
-       JOIN users.permissions p       ON p.id = rp."permissionId"
-       WHERE p.name = $1 AND u."deletedAt" IS NULL`,
-      permission,
-    ).catch(() => [] as Array<{ id: string }>);
-    return rows.map((r) => r.id);
+    return this.chain.usersWithPermission(permission);
   }
 
   private async hasPermission(userId: string, permission: string): Promise<boolean> {
@@ -148,7 +148,14 @@ export class TransactionsService {
   // رقماً، فلا تَبقى في تسلسلٍ ماليٍّ ثغرةٌ لا يُعرَف سببُها.
   // النوعُ مُرخًى لأن المُستدعين يُمرِّرون include مختلفةً، فشكلُ النتيجة يختلف
   // بينهم؛ وما يَقرؤه كلٌّ منهم مضمونٌ بما طلبه في include نفسِه.
-  private async createTx(args: { data: any; include?: any }): Promise<any> {
+  // و`onCreated` يُنفَّذ في المعاملة نفسِها: خطواتُ المسار تُولَد مع الأمر أو لا
+  // يُولَد. وأمرٌ معلَّقٌ بلا خطواتٍ طلبٌ لا يَقدر أحدٌ على البتِّ فيه ولا على
+  // إلغائه — مالٌ محجوزٌ لا مخرَجَ له إلا بتعديلٍ يدويٍّ على قاعدة البيانات.
+  private async createTx(args: {
+    data: any;
+    include?: any;
+    onCreated?: (tx: any, created: any) => Promise<void>;
+  }): Promise<any> {
     return this.prisma.$transaction(async (tx) => {
       const year = this.businessYear();
       const rows = await tx.$queryRawUnsafe<Array<{ lastValue: number }>>(
@@ -167,10 +174,13 @@ export class TransactionsService {
       // فليُفرَز بالتاريخ، أو تُوسَّع الخاناتُ وقتَها. والتوليدُ لا يَعتمد على
       // الترتيب أصلاً: الرقمُ يأتي من عدّادٍ لا من أكبرِ قيمةٍ مقروءة.
       const referenceNumber = `CB-${year}-${String(seq).padStart(4, '0')}`;
-      return tx.cashTransaction.create({
-        ...args,
+      const { onCreated, ...createArgs } = args;
+      const created = await tx.cashTransaction.create({
+        ...createArgs,
         data: { ...args.data, referenceNumber },
       } as any);
+      if (onCreated) await onCreated(tx, created);
+      return created;
     });
   }
 
@@ -292,33 +302,68 @@ export class TransactionsService {
         attachmentUrl: dto.attachmentUrl ?? null,
         createdByUserId: userId,
         status,
+        // مسارُ الموافقة يُفتَح مع الأمر نفسِه، على خطوته الأولى
+        ...(status === 'PENDING_CEO_APPROVAL'
+          ? { approvalKind: 'DISBURSEMENT', approvalAttempt: 1, currentStepOrder: APPROVAL_CHAIN[0].stepOrder }
+          : {}),
         // طلبٌ ينتظر البتَّ فيه لم يَمَسَّ رصيداً، فلا لقطةَ له حتى يُوافَق عليه
         ...(status === 'COMPLETED'
           ? { balanceBefore: balance, balanceAfter: balance - dto.amount }
           : {}),
       },
       include: { currency: true },
+      onCreated: status === 'PENDING_CEO_APPROVAL'
+        ? (tx, row) => this.chain.createSteps(tx, row.id, 'DISBURSEMENT', 1)
+        : undefined,
     });
 
     if (status === 'PENDING_CEO_APPROVAL') {
       await this.audit('CASHBOX_DISBURSEMENT_REQUESTED', created.id, userId, box.name, {
         amount: String(created.amount), currency: created.currency.code,
         cashBoxId: box.id, targetEmployeeId: dto.targetEmployeeId, reason: dto.reason,
+        chain: APPROVAL_CHAIN.map((s) => s.approverRole),
       });
-      const approvers = await this.usersWithPermission(CEO_APPROVE_PERMISSION);
-      const employeeName = await this.employeeName(dto.targetEmployeeId);
-      const msg = `طلب صرف ${this.money(created.amount, created.currency.code)} من ${box.name}`
-        + (employeeName ? ` للموظف ${employeeName}` : '')
-        + `. السبب: ${dto.reason}`;
-      for (const approver of approvers) {
-        if (approver === userId) continue;
-        await this.notify(
-          approver, created, 'CASH_DISBURSEMENT_PENDING',
-          'صرف بانتظار موافقتك', msg,
-        );
-      }
+      await this.notifyStepTurn(created, box.name, APPROVAL_CHAIN[0].approverRole, 'DISBURSEMENT', userId);
     }
     return created;
+  }
+
+  // ── مسارُ الموافقة ────────────────────────────────────────────────────────
+
+  /**
+   * «صار دورك»: يُشعَر أصحابُ الخطوة الواقفِ عليها المسارُ الآن.
+   *
+   * ولا يُستثنى من يُشعَر لأنه هو من حرَّك الخطوةَ السابقة: من يَشغل منصبين
+   * يُوقِّع عن كلٍّ منهما، فكتمُ إشعارِ دورِه الثاني يُوقِف المسارَ عند من لا
+   * يَعلم أنه واقفٌ عليه.
+   *
+   * وخلوُّ المنصب لا يَكتُم خبرَه: يُكتَب في سجل التدقيق أن خطوةً لا أحدَ لها،
+   * فيُعرَف لماذا لم يَتحرَّك أمرٌ بدل أن يُظَنَّ عُطلاً في النظام.
+   */
+  private async notifyStepTurn(
+    t: { id: string; cashBoxId: string; referenceNumber?: string | null; amount: unknown; reason?: string | null; createdByUserId: string; currency: { code: string } },
+    boxName: string,
+    role: ApproverRole,
+    kind: ApprovalKind,
+    actorUserId: string,
+  ) {
+    const recipients = await this.chain.eligibleUserIds(role, t.createdByUserId);
+    const what = kind === 'CANCELLATION' ? 'إلغاء صرف' : 'صرف';
+    const head = kind === 'CANCELLATION' ? 'إلغاء صرف بانتظار موافقتك' : 'صرف بانتظار موافقتك';
+    const msg = `${what} ${this.money(t.amount, t.currency.code)} من ${boxName}`
+      + (t.reason ? `. السبب: ${t.reason}` : '')
+      + ` — بصفتك ${this.chain.roleLabel(role)}`;
+
+    if (!recipients.length) {
+      await this.audit('CASHBOX_APPROVAL_STEP_UNASSIGNED', t.id, actorUserId, boxName, {
+        kind, approverRole: role, source: this.chain.describeRoleSource(role),
+        note: 'لا أحد يَشغل هذه الخطوة — المسار واقف حتى يُسنَد',
+      });
+      return;
+    }
+    for (const r of recipients) {
+      await this.notify(r, t, kind === 'CANCELLATION' ? 'CASH_CANCELLATION_PENDING' : 'CASH_DISBURSEMENT_PENDING', head, msg);
+    }
   }
 
   // أمر قبض — من مريض أو زبون، بالضبط واحد منهم. مبلغٌ داخل، فلا يدخل الرصيدَ
@@ -515,55 +560,290 @@ export class TransactionsService {
     }
   }
 
-  // موافقة المدير التنفيذي على الصرف. الرصيدُ يُفحَص الآن من جديد لا عند الطلب
-  // وحدَه: ما بينهما قد يُصرَف غيرُه فلا يبقى المبلغُ متاحاً.
-  async ceoApprove(id: string, userId: string) {
-    const t = await this.loadPending(id, 'PENDING_CEO_APPROVAL');
-    const balance = await this.cashBoxes.getBalance(t.cashBoxId, t.currencyId);
-    if (balance < Number(t.amount)) {
-      throw new BadRequestException({
-        code: 'INSUFFICIENT_BALANCE',
-        message: `رصيد الصندوق الحالي (${balance}) أقل من مبلغ الصرف المطلوب (${Number(t.amount)}) — تعذّرت الموافقة`,
-      });
-    }
-    const ok = await this.transitionGuarded(id, 'PENDING_CEO_APPROVAL', {
-      status: 'COMPLETED', decidedByUserId: userId, decidedAt: new Date(), rejectReason: null,
-      // الرصيدُ المقروءُ للتوِّ هو عينُ «قبلها»، فالحركةُ لم تكتمل بعد فلا تَشملها
-      balanceBefore: balance, balanceAfter: balance - Number(t.amount),
+  /** الخطوةُ الواقفُ عليها المسارُ الآن — بالنوعِ والمحاولةِ والرتبة، لا بالرتبة وحدَها. */
+  private async currentStep(t: {
+    id: string; approvalKind: string | null; approvalAttempt: number | null; currentStepOrder: number | null;
+  }) {
+    if (!t.approvalKind || !t.currentStepOrder) return null;
+    return this.prisma.cashApprovalStep.findFirst({
+      where: {
+        transactionId: t.id,
+        kind: t.approvalKind as any,
+        attempt: t.approvalAttempt ?? 1,
+        stepOrder: t.currentStepOrder,
+      },
     });
-    this.assertDecided(ok);
-
-    await this.audit('CASHBOX_DISBURSEMENT_APPROVED', id, userId, t.cashBox.name, {
-      amount: String(t.amount), currency: t.currency.code, balanceAtApproval: balance,
-    });
-    if (t.createdByUserId !== userId) {
-      await this.notify(
-        t.createdByUserId, t, 'CASH_DISBURSEMENT_APPROVED',
-        'تمت الموافقة على الصرف',
-        `وُوفق على صرف ${this.money(t.amount, t.currency.code)} من ${t.cashBox.name}`,
-      );
-    }
-    return this.findOne(id);
   }
 
-  async ceoReject(id: string, reason: string, userId: string) {
-    const t = await this.loadPending(id, 'PENDING_CEO_APPROVAL');
-    const ok = await this.transitionGuarded(id, 'PENDING_CEO_APPROVAL', {
-      status: 'REJECTED', decidedByUserId: userId, decidedAt: new Date(), rejectReason: reason,
+  /**
+   * بتُّ خطوةٍ واحدةٍ من المسار: موافقةً أو رفضاً.
+   *
+   * ونقطةُ التسلسل هي الخطوةُ نفسُها: مُوقِّعانِ يَنقُران في اللحظة ذاتها لا
+   * يَنفُذ منهما إلا من سبق إلى تبديلِ حالةِ الخطوة من PENDING، فلا يُحسَب
+   * توقيعٌ مرتين ولا يُقفَز إلى خطوتين.
+   *
+   * والرصيدُ يُفحَص قبل استهلاكِ التوقيعِ الأخير لا بعده: فحصٌ بعدَه يَحرِق
+   * موافقةً لا تُنفَّذ، فيَظهر الأمرُ مُوافَقاً عليه وهو واقف.
+   */
+  private async decide(id: string, userId: string, approved: boolean, reason?: string) {
+    const t = await this.prisma.cashTransaction.findUnique({
+      where: { id },
+      include: { currency: true, cashBox: true, relatedCashBox: true },
     });
-    this.assertDecided(ok);
+    if (!t) throw new NotFoundException({ code: 'TRANSACTION_NOT_FOUND', message: 'الحركة غير موجودة' });
 
-    await this.audit('CASHBOX_DISBURSEMENT_REJECTED', id, userId, t.cashBox.name, {
-      amount: String(t.amount), currency: t.currency.code, reason,
-    });
-    if (t.createdByUserId !== userId) {
-      await this.notify(
-        t.createdByUserId, t, 'CASH_DISBURSEMENT_REJECTED',
-        'رُفض طلب الصرف',
-        `رُفض صرف ${this.money(t.amount, t.currency.code)} من ${t.cashBox.name}. السبب: ${reason}`,
-      );
+    const kind = (t as any).approvalKind as ApprovalKind | null;
+    if (!kind || !(t as any).currentStepOrder) {
+      throw new BadRequestException({
+        code: 'NO_OPEN_APPROVAL',
+        message: 'ما في مسار موافقة مفتوح على هذا الأمر',
+        details: { status: t.status },
+      });
     }
-    return this.findOne(id);
+
+    const step = await this.currentStep(t as any);
+    if (!step || step.status !== 'PENDING') {
+      throw new BadRequestException({
+        code: 'APPROVAL_STEP_NOT_PENDING',
+        message: 'الخطوة الحالية حُسمت للتوّ — راجعي حالة الأمر',
+      });
+    }
+
+    const role = step.approverRole as ApproverRole;
+    if (!(await this.chain.isEligible(role, userId, t.createdByUserId))) {
+      throw new ForbiddenException({
+        code: 'NOT_YOUR_APPROVAL_TURN',
+        message: `هذه الخطوة لـ${this.chain.roleLabel(role)} (${this.chain.describeRoleSource(role)})`,
+        details: { approverRole: role, stepOrder: step.stepOrder, kind },
+      });
+    }
+
+    const amount = Number(t.amount);
+    const isLast = step.stepOrder === LAST_STEP_ORDER;
+
+    let balance: number | null = null;
+    if (approved && isLast && kind === 'DISBURSEMENT') {
+      balance = await this.cashBoxes.getBalance(t.cashBoxId, t.currencyId);
+      if (balance < amount) {
+        throw new BadRequestException({
+          code: 'INSUFFICIENT_BALANCE',
+          message: `رصيد الصندوق الحالي (${balance}) أقل من مبلغ الصرف المطلوب (${amount}) — تعذّرت الموافقة`,
+        });
+      }
+    }
+
+    const marked = await this.prisma.cashApprovalStep.updateMany({
+      where: { id: step.id, status: 'PENDING' },
+      data: {
+        status: approved ? 'APPROVED' : 'REJECTED',
+        reviewedBy: userId, reviewedAt: new Date(), notes: reason ?? null,
+      },
+    });
+    this.assertDecided(marked.count === 1);
+
+    const next = approved && !isLast
+      ? APPROVAL_CHAIN.find((s) => s.stepOrder > step.stepOrder) ?? null
+      : null;
+
+    const data: any = next
+      ? { currentStepOrder: next.stepOrder }
+      : approved && kind === 'DISBURSEMENT'
+        ? {
+            status: 'COMPLETED', approvalKind: null, approvalAttempt: null, currentStepOrder: null,
+            decidedByUserId: userId, decidedAt: new Date(), rejectReason: null,
+            // الرصيدُ المقروءُ للتوِّ هو عينُ «قبلها»: الأمرُ لم يُنفَّذ بعد فلا يَشمله
+            balanceBefore: balance, balanceAfter: (balance as number) - amount,
+          }
+        : approved && kind === 'CANCELLATION'
+          // الحالةُ CANCELLED وحدَها تُرجِع المبلغ: الرصيدُ يُحسَب من المنفَّذ، ولا
+          // تُسجَّل حركةٌ معاكسةٌ فلا يَنتفخ السجلُّ بما لم يَحدث. ولقطةُ الرصيد
+          // القديمةُ تبقى: هي شهادةٌ على ما جرى يومَ خرج المال، لا حالةٌ راهنة.
+          ? {
+              status: 'CANCELLED', approvalKind: null, approvalAttempt: null, currentStepOrder: null,
+              decidedByUserId: userId, decidedAt: new Date(),
+            }
+          : kind === 'DISBURSEMENT'
+            ? {
+                status: 'REJECTED', approvalKind: null, approvalAttempt: null, currentStepOrder: null,
+                decidedByUserId: userId, decidedAt: new Date(), rejectReason: reason ?? null,
+              }
+            // رفضُ الإلغاء يُبقي الأمرَ منفَّذاً كما كان: لا حالتُه تتبدَّل ولا
+            // قرارُه الأول يُمحى. ويبقى `cancelReason` مكتوباً أنه طُلِب ورُفِض.
+            : { approvalKind: null, approvalAttempt: null, currentStepOrder: null };
+
+    const advanced = await this.prisma.cashTransaction.updateMany({
+      where: { id, approvalKind: kind as any, currentStepOrder: step.stepOrder },
+      data,
+    });
+    if (advanced.count !== 1) {
+      // تبدَّل حالُ الأمر بين قراءتنا وكتابتنا — تُرَدُّ الخطوةُ كما كانت، فلا
+      // يَبقى توقيعٌ مُحتسَبٌ على مسارٍ لم يَتحرَّك
+      await this.prisma.cashApprovalStep.updateMany({
+        where: { id: step.id },
+        data: { status: 'PENDING', reviewedBy: null, reviewedAt: null, notes: null },
+      }).catch(() => {});
+      this.assertDecided(false);
+    }
+
+    await this.audit(
+      approved ? 'CASHBOX_APPROVAL_STEP_APPROVED' : 'CASHBOX_APPROVAL_STEP_REJECTED',
+      id, userId, t.cashBox.name,
+      {
+        kind, attempt: (t as any).approvalAttempt ?? 1,
+        stepOrder: step.stepOrder, approverRole: role,
+        amount: String(t.amount), currency: t.currency.code,
+        reason: reason ?? null,
+        outcome: next ? `انتقل إلى الخطوة ${next.stepOrder}` : (data.status ?? 'بقي كما هو'),
+        ...(balance !== null ? { balanceAtApproval: balance } : {}),
+      },
+    );
+
+    await this.notifyAfterDecision(t as any, kind, step, next?.approverRole ?? null, approved, reason, userId);
+    // بمنظور الفاعل: من جَمَع منصبين يَعرف من الردِّ أن الدورَ صار إليه مرةً
+    // أخرى، فلا يَنتظر إشعاراً ليُكمِل ما هو واقفٌ عليه
+    return this.findOne(id, userId);
+  }
+
+  /**
+   * الإشعارُ بعد كل قرار: إمّا «صار دورك» لمن بعده، وإمّا خبرُ النهاية لمن يَعنيه.
+   *
+   * ومن وقَّع قبلَ الرفضِ يُخبَر به: وقَّع على مالٍ لم يَخرج، فسكوتُنا يَجعله
+   * يَحسَب أنه خرج.
+   */
+  private async notifyAfterDecision(
+    t: any, kind: ApprovalKind,
+    step: { id: string; stepOrder: number; attempt: number; approverRole: string },
+    nextRole: ApproverRole | null, approved: boolean, reason: string | undefined, actorUserId: string,
+  ) {
+    const boxName = t.cashBox?.name ?? '';
+    const money = this.money(t.amount, t.currency.code);
+    const rejectedByRole = this.chain.roleLabel(step.approverRole);
+
+    if (nextRole) {
+      await this.notifyStepTurn(t, boxName, nextRole, kind, actorUserId);
+      return;
+    }
+
+    // من سبق فوقَّع على هذه المحاولة — ليُخبَر بما انتهت إليه
+    const prior = await this.prisma.cashApprovalStep.findMany({
+      where: {
+        transactionId: t.id, kind: kind as any, attempt: step.attempt,
+        stepOrder: { lt: step.stepOrder }, reviewedBy: { not: null },
+      },
+      select: { reviewedBy: true },
+    }).catch(() => [] as Array<{ reviewedBy: string | null }>);
+
+    const audience = new Set<string>(
+      [t.createdByUserId, t.cancelRequestedByUserId, ...prior.map((p) => p.reviewedBy)]
+        .filter(Boolean) as string[],
+    );
+    audience.delete(actorUserId);
+
+    const [type, title, body] = approved && kind === 'DISBURSEMENT'
+      ? ['CASH_DISBURSEMENT_APPROVED', 'اكتملت موافقات الصرف ونُفِّذ',
+         `نُفِّذ صرف ${money} من ${boxName} بعد اكتمال الموافقات الأربع`]
+      : approved
+        ? ['CASH_CANCELLATION_APPROVED', 'أُلغي أمر الصرف',
+           `أُلغي أمر صرف ${money} من ${boxName} ورجع المبلغ للصندوق`]
+        : kind === 'DISBURSEMENT'
+          ? ['CASH_DISBURSEMENT_REJECTED', 'رُفض طلب الصرف',
+             `رُفض صرف ${money} من ${boxName} عند خطوة ${rejectedByRole}. السبب: ${reason ?? '—'}`]
+          : ['CASH_CANCELLATION_REJECTED', 'رُفض إلغاء أمر الصرف',
+             `رُفض إلغاء صرف ${money} من ${boxName} عند خطوة ${rejectedByRole} — الأمر باقٍ منفَّذاً. السبب: ${reason ?? '—'}`];
+
+    for (const u of audience) await this.notify(u, t, type, title, body);
+  }
+
+  /** موافقةٌ على الخطوة الواقفِ عليها المسار — أيُّ خطوةٍ كانت. */
+  approveStep(id: string, userId: string) {
+    return this.decide(id, userId, true);
+  }
+
+  /** رفضٌ للخطوة الواقفِ عليها المسار، بسببٍ مكتوب. */
+  rejectStep(id: string, reason: string, userId: string) {
+    return this.decide(id, userId, false, reason);
+  }
+
+  // الاسمانِ القديمان يَبقيان عاملين: الواجهةُ تُناديهما، وتغييرُ المسار لا
+  // يَقتضي كسرَ ما يَعمل. وهما الآن بتُّ الخطوةِ الحالية أيَّةً كانت — ومن ليس
+  // دورُه يُرَدّ برسالةٍ تُسمِّي صاحبَ الدور.
+  ceoApprove(id: string, userId: string) {
+    return this.decide(id, userId, true);
+  }
+
+  ceoReject(id: string, reason: string, userId: string) {
+    return this.decide(id, userId, false, reason);
+  }
+
+  /**
+   * طلبُ إلغاءِ أمرِ صرفٍ نُفِّذ — يَمشي على المسار نفسِه بسببٍ مكتوب.
+   *
+   * والحالةُ تبقى `COMPLETED` طولَ المسار: المالُ خرج فعلاً، فعدُّه عائداً قبل
+   * أن يُقَرَّ الإلغاءُ يُظهِر في الصندوق رصيداً ليس فيه فيُصرَف مرتين.
+   */
+  async requestCancellation(id: string, reason: string, userId: string) {
+    const t = await this.prisma.cashTransaction.findUnique({
+      where: { id }, include: { currency: true, cashBox: true },
+    });
+    if (!t) throw new NotFoundException({ code: 'TRANSACTION_NOT_FOUND', message: 'الحركة غير موجودة' });
+    if (t.transactionType !== 'DISBURSEMENT') {
+      throw new BadRequestException({
+        code: 'NOT_A_DISBURSEMENT', message: 'مسار الإلغاء لأوامر الصرف فقط',
+      });
+    }
+    if ((t as any).approvalKind) {
+      throw new BadRequestException({
+        code: 'APPROVAL_ALREADY_OPEN',
+        message: 'في مسار موافقة مفتوح على هذا الأمر — يُحسَم قبل طلب الإلغاء',
+        details: { approvalKind: (t as any).approvalKind, currentStepOrder: (t as any).currentStepOrder },
+      });
+    }
+    if (t.status !== 'COMPLETED') {
+      throw new BadRequestException({
+        code: 'TRANSACTION_NOT_COMPLETED',
+        message: `أمرٌ حالتُه ${t.status} لا يُلغى بالمسار — المعلَّقُ يُسحَب، والمرفوضُ والملغيُّ انتهى`,
+      });
+    }
+    // صاحبُ الطلب يَرجع عن أمره، ومن يَملك إدارةَ الصناديق يَرجع عن أمرِ غيره:
+    // من انتقل أو غاب لا يَبقى أمرُه الخاطئُ قائماً لأنه وحدَه من يَلغيه
+    const isRequester = t.createdByUserId === userId;
+    if (!isRequester && !(await this.hasPermission(userId, ADMIN_PERMISSION))) {
+      throw new ForbiddenException({
+        code: 'NOT_REQUESTER',
+        message: 'طلب الإلغاء لصاحب الأمر، أو لمن يملك إدارة الصناديق',
+      });
+    }
+
+    const attempt = await this.chain.nextAttempt(id, 'CANCELLATION');
+    const first = APPROVAL_CHAIN[0];
+
+    await this.prisma.$transaction(async (tx) => {
+      const opened = await tx.cashTransaction.updateMany({
+        where: { id, status: 'COMPLETED', approvalKind: null },
+        data: {
+          approvalKind: 'CANCELLATION', approvalAttempt: attempt, currentStepOrder: first.stepOrder,
+          cancelReason: reason, cancelRequestedByUserId: userId, cancelRequestedAt: new Date(),
+        },
+      });
+      if (opened.count !== 1) {
+        throw new BadRequestException({
+          code: 'APPROVAL_ALREADY_OPEN',
+          message: 'تبدّلت حالة الأمر للتوّ — راجعيها قبل طلب الإلغاء',
+        });
+      }
+      await this.chain.createSteps(tx, id, 'CANCELLATION', attempt);
+    });
+
+    await this.audit('CASHBOX_CANCELLATION_REQUESTED', id, userId, t.cashBox.name, {
+      amount: String(t.amount), currency: t.currency.code, reason, attempt,
+      chain: APPROVAL_CHAIN.map((s) => s.approverRole),
+    });
+    await this.notifyStepTurn(
+      { ...(t as any), reason }, t.cashBox.name, first.approverRole, 'CANCELLATION', userId,
+    );
+    // بمنظور الفاعل: من جَمَع منصبين يَعرف من الردِّ أن الدورَ صار إليه مرةً
+    // أخرى، فلا يَنتظر إشعاراً ليُكمِل ما هو واقفٌ عليه
+    return this.findOne(id, userId);
   }
 
   // سحبُ الطلب قبل البتّ فيه، ولصاحبه وحدَه: من طَلَب هو من يَرجع عن طلبه،
@@ -579,17 +859,27 @@ export class TransactionsService {
     if (t.status !== 'PENDING_CEO_APPROVAL' && t.status !== 'PENDING_RECEIPT') {
       throw new BadRequestException({
         code: 'TRANSACTION_NOT_PENDING',
-        message: 'ما يمكن إلغاء حركة حُسمت أو نُفّذت',
+        // أمرٌ نُفِّذ وخرج مالُه لا يُسحَب بل يُلغى بمسارٍ وسبب
+        message: t.status === 'COMPLETED'
+          ? 'الأمر نُفِّذ وخرج مبلغُه — إلغاؤه يكون بطلب إلغاء على مسار الموافقات (cancel-request) بسببٍ مكتوب'
+          : 'ما يمكن إلغاء حركة حُسمت أو نُفّذت',
       });
     }
+    // سحبُ طلبٍ لم يُنفَّذ يُقفِل مسارَه. وخطواتُه الباقيةُ تبقى PENDING كما هي:
+    // سجلٌّ لأنها لم تُبلَغ أصلاً، و`approvalKind = null` هو الدليلُ أن المسارَ
+    // أُقفِل — فلا يُمحى شيءٌ ولا يُكتَب قرارٌ لم يَتَّخذه أحد.
     const ok = await this.transitionGuarded(id, t.status as TxStatus, {
       status: 'CANCELLED', decidedByUserId: userId, decidedAt: new Date(),
+      approvalKind: null, approvalAttempt: null, currentStepOrder: null,
     });
     this.assertDecided(ok);
     await this.audit('CASHBOX_TRANSACTION_CANCELLED', id, userId, t.cashBox.name, {
       amount: String(t.amount), currency: t.currency.code, fromStatus: t.status,
+      withdrawnAtStep: (t as any).currentStepOrder ?? null,
     });
-    return this.findOne(id);
+    // بمنظور الفاعل: من جَمَع منصبين يَعرف من الردِّ أن الدورَ صار إليه مرةً
+    // أخرى، فلا يَنتظر إشعاراً ليُكمِل ما هو واقفٌ عليه
+    return this.findOne(id, userId);
   }
 
   // ── تأكيد الاستلام ────────────────────────────────────────────────────────
@@ -631,7 +921,9 @@ export class TransactionsService {
         `أُكِّد استلام ${this.money(t.amount, t.currency.code)}`,
       );
     }
-    return this.findOne(id);
+    // بمنظور الفاعل: من جَمَع منصبين يَعرف من الردِّ أن الدورَ صار إليه مرةً
+    // أخرى، فلا يَنتظر إشعاراً ليُكمِل ما هو واقفٌ عليه
+    return this.findOne(id, userId);
   }
 
   // «لم يصل». وأثرُه يَقع من تلقائه: التسليمُ والتعبئةُ كان المبلغُ خارجاً من
@@ -658,24 +950,84 @@ export class TransactionsService {
         `لم يُستلَم ${this.money(t.amount, t.currency.code)} — ${returned}. السبب: ${reason}`,
       );
     }
-    return this.findOne(id);
+    // بمنظور الفاعل: من جَمَع منصبين يَعرف من الردِّ أن الدورَ صار إليه مرةً
+    // أخرى، فلا يَنتظر إشعاراً ليُكمِل ما هو واقفٌ عليه
+    return this.findOne(id, userId);
   }
 
   // ── العرض ─────────────────────────────────────────────────────────────────
 
-  async findOne(id: string) {
+  async findOne(id: string, viewerUserId?: string) {
     const t = await this.prisma.cashTransaction.findUnique({
       where: { id },
       include: { currency: true, cashBox: true, relatedCashBox: true },
     });
     if (!t) throw new NotFoundException({ code: 'TRANSACTION_NOT_FOUND', message: 'الحركة غير موجودة' });
-    const [enriched] = await this.withActorNames([t]);
+    const [enriched] = await this.withActorNames([t], viewerUserId);
     return enriched;
   }
 
+  /**
+   * صفحةُ أمرٍ واحد، لمن يَحقُّ له فتحُها.
+   *
+   * ولا تُحجَب بصلاحيةِ قراءةِ الحركات وحدَها: المسؤولُ المالي والمحاسبُ يُشعَران
+   * بأمرٍ ويُطلَب منهما قرارٌ فيه، ومن لا يَقدر على فتحِ ما يُشعَر به لا يُقرِّر.
+   * فالإذنُ هنا صفةٌ في العلاقة بالأمر لا صلاحيةٌ عامّة: طالبُه، أو طرفٌ في
+   * مساره، أو من وقَّع فيه، أو أمينُ صندوقه، أو صاحبُ الصلاحية العامة.
+   */
+  async findOneForViewer(id: string, user: { userId: string; permissions?: string[] }) {
+    const t: any = await this.findOne(id, user.userId);
+    const permissions = user?.permissions ?? [];
+    if (permissions.includes('cashbox.transactions.read')) return t;
+    if (!user?.userId) {
+      throw new ForbiddenException({ code: 'FORBIDDEN', message: 'لا تملك إذن قراءة هذا الأمر' });
+    }
+    if (t.createdByUserId === user.userId) return t;
+    if (t.cancelRequestedByUserId === user.userId) return t;
+    if ((t.approvalSteps ?? []).some((s: any) => s.reviewedBy === user.userId)) return t;
+    if (t.approvalKind && await this.chain.isAnyChainRole(user.userId, t.createdByUserId)) return t;
+    const custodian = await this.cashBoxes.custodianUserId(t.cashBoxId).catch(() => null);
+    if (custodian && custodian === user.userId) return t;
+
+    throw new ForbiddenException({
+      code: 'TRANSACTION_NOT_YOURS',
+      message: 'لا تملك إذن قراءة هذا الأمر — لست طالبَه ولا طرفاً في مساره ولا أمينَ صندوقه',
+    });
+  }
+
+  /**
+   * الأوامرُ الواقفةُ على هذا المستخدم الآن — صندوقُه هو.
+   *
+   * ولا يَكفي الإشعارُ عنها: من أغلق إشعارَه أو قرأه على عجلٍ لا يبقى له طريقٌ
+   * إلى ما ينتظره، فيَقف أمرٌ لا لأن أحداً رفضه بل لأن أحداً لم يَجده.
+   */
+  async pendingMyApproval(userId: string) {
+    const open = await this.prisma.cashTransaction.findMany({
+      where: { approvalKind: { not: null }, currentStepOrder: { not: null } },
+      include: { currency: true, cashBox: true, relatedCashBox: true },
+      orderBy: { createdAt: 'asc' },
+      take: 200,
+    });
+    if (!open.length) return { items: [], total: 0 };
+
+    const enriched = await this.withActorNames(open, userId);
+    const items = enriched.filter((t: any) => t.isMyTurn);
+    return { items, total: items.length };
+  }
+
   // أسماءُ الطالب والحاسم تُحَلُّ دفعةً واحدة للصفحة كلِّها، لا استعلاماً لكل سطر
-  private async withActorNames<T extends { createdByUserId: string; decidedByUserId: string | null }>(rows: T[]) {
-    const userIds = [...new Set(rows.flatMap((r) => [r.createdByUserId, r.decidedByUserId]).filter(Boolean))] as string[];
+  private async withActorNames<T extends { id: string; createdByUserId: string; decidedByUserId: string | null }>(
+    rows: T[],
+    viewerUserId?: string,
+  ) {
+    // خطواتُ الصفحة كلِّها باستعلامٍ واحد، ومعها من وقَّعها ليُحَلَّ اسمُه مع الباقين
+    const stepsByTx = await this.chain.stepsByTransaction(rows.map((r) => r.id));
+    const stepReviewers = [...stepsByTx.values()].flat().map((s: any) => s.reviewedBy);
+
+    const userIds = [...new Set([
+      ...rows.flatMap((r) => [r.createdByUserId, r.decidedByUserId, (r as any).cancelRequestedByUserId]),
+      ...stepReviewers,
+    ].filter(Boolean))] as string[];
     let nameByUserId = new Map<string, string>();
     if (userIds.length > 0) {
       const found = await this.prisma.$queryRawUnsafe<Array<{ userId: string; name: string | null }>>(
@@ -700,14 +1052,58 @@ export class TransactionsService {
       nameByCustomerId = new Map(found.filter((f) => f.name?.trim()).map((f) => [f.id, f.name!.trim()]));
     }
 
-    return rows.map((r) => ({
-      ...r,
-      requestedByName: nameByUserId.get(r.createdByUserId) ?? null,
-      decidedByName: r.decidedByUserId ? nameByUserId.get(r.decidedByUserId) ?? null : null,
-      customer: (r as any).customerId
-        ? { id: (r as any).customerId, name: nameByCustomerId.get((r as any).customerId) ?? null }
-        : null,
-    }));
+    // «هل الدورُ دوري» — يُحسَب للصفحة كلِّها بفحصٍ واحدٍ لكل دورٍ قائم، لا
+    // بفحصٍ لكل سطر. وبغيره تَعرض الواجهةُ زرَّ موافقةٍ يُرَدُّ عند النقر، أو
+    // تَحجبه عن صاحبه فيَقف الأمرُ وهو ينتظره.
+    const myRoles = new Set<string>();
+    if (viewerUserId) {
+      const openRoles = new Map<string, string>(); // role → requesterUserId (أيُّ واحدٍ يكفي لغير REQUESTER)
+      for (const r of rows as any[]) {
+        if (!r.approvalKind || !r.currentStepOrder) continue;
+        const step = (stepsByTx.get(r.id) ?? []).find((s: any) =>
+          s.kind === r.approvalKind && s.attempt === (r.approvalAttempt ?? 1)
+          && s.stepOrder === r.currentStepOrder && s.status === 'PENDING');
+        if (step) openRoles.set(step.approverRole, r.createdByUserId);
+      }
+      for (const [role, requester] of openRoles) {
+        // REQUESTER يُفحَص بالمطابقة المباشرة، فلا يُخلَط بين طالبٍ وطالب
+        if (role === 'REQUESTER') continue;
+        if (await this.chain.isEligible(role as ApproverRole, viewerUserId, requester)) myRoles.add(role);
+      }
+    }
+
+    return rows.map((r) => {
+      const steps = (stepsByTx.get(r.id) ?? []).map((s: any) => ({
+        ...s,
+        approverRoleLabel: this.chain.roleLabel(s.approverRole),
+        reviewedByName: s.reviewedBy ? nameByUserId.get(s.reviewedBy) ?? null : null,
+      }));
+      const row = r as any;
+      const current = row.approvalKind && row.currentStepOrder
+        ? steps.find((s: any) =>
+            s.kind === row.approvalKind && s.attempt === (row.approvalAttempt ?? 1)
+            && s.stepOrder === row.currentStepOrder) ?? null
+        : null;
+      const isMyTurn = !!(viewerUserId && current && current.status === 'PENDING'
+        && (current.approverRole === 'REQUESTER'
+          ? row.createdByUserId === viewerUserId
+          : myRoles.has(current.approverRole)));
+
+      return {
+        ...r,
+        requestedByName: nameByUserId.get(r.createdByUserId) ?? null,
+        decidedByName: r.decidedByUserId ? nameByUserId.get(r.decidedByUserId) ?? null : null,
+        cancelRequestedByName: row.cancelRequestedByUserId
+          ? nameByUserId.get(row.cancelRequestedByUserId) ?? null
+          : null,
+        customer: row.customerId
+          ? { id: row.customerId, name: nameByCustomerId.get(row.customerId) ?? null }
+          : null,
+        approvalSteps: steps,
+        currentStep: current,
+        isMyTurn,
+      };
+    });
   }
 
   // الحاويةُ تعمل بالتوقيت العالمي والعملُ على ساعةٍ تَسبقه بثلاث، فيومٌ يُطلَب
@@ -750,7 +1146,7 @@ export class TransactionsService {
     return range;
   }
 
-  async list(query: ListTransactionsQueryDto, viewer?: { permissions?: string[] }) {
+  async list(query: ListTransactionsQueryDto, viewer?: { userId?: string; permissions?: string[] }) {
     const page = Math.max(1, query.page || 1);
     const limit = Math.min(100, Math.max(1, query.limit || 20));
     const where: any = {};
@@ -781,7 +1177,7 @@ export class TransactionsService {
     ]);
     // رصيدُ الطرف المقابل رصيدُ صندوقٍ آخر. فأمينُ الفرعيِّ يرى حركتَه ولا يرى
     // ما في الرئيسي قبلها وبعدها — وذلك ما تحجبه صلاحيةُ قراءة الصناديق.
-    const named = await this.withActorNames(items);
+    const named = await this.withActorNames(items, viewer?.userId);
     const maySeeOtherBoxes = (viewer?.permissions ?? []).includes('cashbox.boxes.read');
     const visible = maySeeOtherBoxes
       ? named

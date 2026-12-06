@@ -55,26 +55,63 @@ export class TransactionsController {
     return this.service.refill(dto, user.userId);
   }
 
-  // ── قرار المدير التنفيذي على الصرف ────────────────────────────────────────
+  // ── مسارُ الموافقة على أمر الصرف ───────────────────────────────────────────
+  //
+  // أربعُ خطواتٍ على التوالي: المسؤولُ المالي، ثم المديرُ التنفيذي، ثم طالبُ
+  // الأمر، ثم المحاسب. ولا `@Permission` على البتِّ: الشرطُ أضيقُ من أيِّ
+  // صلاحية — أن تكون الخطوةُ الواقفةُ الآن خطوتَك أنت، وهو ما تَفحصه الخدمة.
+  //
+  // ولو عُلِّقت صلاحيةٌ هنا لَوقف المسارُ عند أولِ منصبٍ لم تُسنَد إليه — بلا
+  // خطأٍ ظاهرٍ ولا سببٍ يُفهَم، إلا أن يُفتَح سجلُّ الخدمة.
 
+  // «بانتظار موافقتي» — يُعلَن قبل `:id` وإلا قرأه المسارُ معرِّفَ أمر
+  @Get('pending-my-approval')
+  pendingMyApproval(@User() user: any) {
+    return this.service.pendingMyApproval(user.userId);
+  }
+
+  // صفحةُ الأمر، وإليها يَصل من يَنقُر الإشعار. والإذنُ يُفحَص في الخدمة: صفةٌ
+  // في العلاقة بالأمر لا صلاحيةٌ عامّة.
+  @Get(':id')
+  findOne(@Param('id') id: string, @User() user: any) {
+    return this.service.findOneForViewer(id, user);
+  }
+
+  @Patch(':id/approve')
+  approve(@Param('id') id: string, @User() user: any) {
+    return this.service.approveStep(id, user.userId);
+  }
+
+  @Patch(':id/reject')
+  reject(@Param('id') id: string, @Body() dto: RejectDto, @User() user: any) {
+    return this.service.rejectStep(id, dto.reason, user.userId);
+  }
+
+  // الاسمانِ القديمان — تُناديهما الواجهةُ القائمة، وهما الآن بتُّ الخطوة الحالية
   @Patch(':id/ceo-approve')
-  @Permission(PERMISSIONS.CASHBOX.CEO_APPROVE)
   ceoApprove(@Param('id') id: string, @User() user: any) {
     return this.service.ceoApprove(id, user.userId);
   }
 
   @Patch(':id/ceo-reject')
-  @Permission(PERMISSIONS.CASHBOX.CEO_APPROVE)
   ceoReject(@Param('id') id: string, @Body() dto: RejectDto, @User() user: any) {
     return this.service.ceoReject(id, dto.reason, user.userId);
   }
 
-  // سحبُ الطلب قبل البتّ فيه. الصلاحيةُ هي صلاحيةُ إنشائه، والقَصرُ على صاحبه
+  // سحبُ الطلب قبل تنفيذه. الصلاحيةُ هي صلاحيةُ إنشائه، والقَصرُ على صاحبه
   // يُفحَص في الخدمة لأنه شرطُ مِلكيةٍ لا شرطُ صلاحية.
   @Patch(':id/cancel')
   @Permission(PERMISSIONS.CASHBOX.TRANSACTIONS_CREATE)
   cancel(@Param('id') id: string, @User() user: any) {
     return this.service.cancel(id, user.userId);
+  }
+
+  // إلغاءُ أمرٍ نُفِّذ وخرج مالُه — يَمشي على المسار نفسِه بسببٍ مكتوب، ولا يَرجع
+  // المبلغُ حتى تَكتمل موافقاتُه الأربع
+  @Patch(':id/cancel-request')
+  @Permission(PERMISSIONS.CASHBOX.TRANSACTIONS_CREATE, PERMISSIONS.CASHBOX.BOXES_MANAGE)
+  cancelRequest(@Param('id') id: string, @Body() dto: RejectDto, @User() user: any) {
+    return this.service.requestCancellation(id, dto.reason, user.userId);
   }
 
   // ── تأكيد صاحب الصندوق المستلِم ───────────────────────────────────────────

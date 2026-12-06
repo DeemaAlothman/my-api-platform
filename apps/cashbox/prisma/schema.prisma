@@ -138,6 +138,33 @@ model CashTransaction {
   decidedAt       DateTime?
   rejectReason    String?               @db.Text
 
+  // ── مسارُ الموافقة على أمر الصرف ──────────────────────────────────────────
+  //
+  // أمرُ الصرف الذي يحتاج موافقةً لا يَبُتُّ فيه واحدٌ بل أربعةٌ على التوالي:
+  // المسؤولُ المالي، ثم المديرُ التنفيذي، ثم طالبُ الأمر نفسُه، ثم المحاسب.
+  // وكلُّ خطوةٍ سطرٌ في `cash_approval_steps` يَحمل من قرَّرها ومتى وبأيِّ سبب،
+  // فلا يُمحى توقيعُ أحدٍ بتوقيع من بعده.
+  //
+  // `approvalKind` هو المسارُ المفتوحُ الآن: موافقةٌ على الأمر، أو على إلغائه،
+  // أو `null` فلا مسارَ مفتوح. و`currentStepOrder` خطوتُه الواقفةُ عليها.
+  // وواحدٌ منهما لا يَكفي: الخطوةُ الثانيةُ في مسار الإلغاء ليست الثانيةَ في
+  // مسار الأمر، فبغير النوعِ لا يُعرَف على أيِّهما وقعت الموافقة.
+  //
+  // و`approvalAttempt` رقمُ المحاولة: إلغاءٌ رُفِض ثم أُعيد طلبُه بسببٍ أوضحَ
+  // مسارٌ جديدٌ بخطواتٍ جديدة، ولا يُمَسُّ المرفوضُ قبله ولا يُحذَف — فيبقى
+  // مكتوباً أنه طُلِب مرةً ورُفِض ولماذا.
+  approvalKind     CashApprovalKind?
+  approvalAttempt  Int?
+  currentStepOrder Int?
+  approvalSteps    CashApprovalStep[]
+
+  // إلغاءُ أمرٍ نُفِّذ وخرج مالُه ليس سحباً لطلبٍ معلَّق، فيَمشي على المسار نفسِه
+  // بسببٍ مكتوب. والحالةُ تبقى `COMPLETED` حتى يُقَرَّ الإلغاءُ آخرَ المسار:
+  // المالُ خرج فعلاً، فعدُّه عائداً قبل القرار كذبٌ على رصيد الصندوق.
+  cancelReason            String?   @db.Text
+  cancelRequestedByUserId String?
+  cancelRequestedAt       DateTime?
+
   // لقطةُ الرصيد لحظةَ وقوعِ أثرِ هذه الحركة، لا محسوبةً عند القراءة: المحسوبُ
   // لاحقاً يتبدَّل بكل حركةٍ تُسجَّل بعده، فلا يَصلُح شاهداً على ما كان.
   // الأولان لصندوق cashBoxId، والمقابلان لصندوق relatedCashBoxId في التسليم والتعبئة.
@@ -152,6 +179,63 @@ model CashTransaction {
   @@index([transactionType])
   @@index([status])
   @@map("cash_transactions")
+  @@schema("cashbox")
+}
+
+// ── مسارُ الموافقة ────────────────────────────────────────────────────────
+//
+// الأدوارُ أربعةٌ بترتيبها، لا بأسماءِ أشخاصٍ ولا بمعرِّفاتهم: من يَشغل المنصبَ
+// يُوقِّع، فإن تغيَّر شاغلُه مشى المسارُ بلا تعديلِ كود. والمسؤولُ المالي والمحاسبُ
+// يُعرَفان بمسمَّاهما الوظيفي، والمديرُ التنفيذي بصلاحيته، والطالبُ بنفسه.
+enum CashApproverRole {
+  FINANCE_OFFICER // المسؤول المالي
+  CEO             // المدير التنفيذي
+  REQUESTER       // طالبُ أمر الصرف
+  ACCOUNTANT      // المحاسب
+
+  @@schema("cashbox")
+}
+
+enum CashApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+
+  @@schema("cashbox")
+}
+
+// مسارانِ لا واحد: الموافقةُ على الأمر، والموافقةُ على إلغائه بعد تنفيذه.
+// وهما بخطواتٍ متماثلةٍ وقراراتٍ منفصلة، فسطرُ الأمر يَحمل الاثنين بلا خلط.
+enum CashApprovalKind {
+  DISBURSEMENT // الموافقة على أمر الصرف
+  CANCELLATION // الموافقة على إلغاء أمرٍ نُفِّذ
+
+  @@schema("cashbox")
+}
+
+// خطوةٌ واحدةٌ من مسارِ قرار. تُنشَأ الأربعُ دفعةً عند فتح المسار لا واحدةً
+// واحدةً: فيَرى طالبُ الأمر الطريقَ كلَّه أمامه ومَن بقي عليه، لا خطوتَه وحدَها.
+model CashApprovalStep {
+  id            String             @id @default(uuid())
+  transactionId String
+  transaction   CashTransaction    @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  kind          CashApprovalKind
+  // رقمُ المحاولة، يبدأ بواحد. مسارٌ رُفِض لا تُعاد كتابةُ خطواته: تُفتَح محاولةٌ
+  // تاليةٌ بخطواتها، فيُقرَأ التاريخُ كلُّه ولا يُمحى قرارٌ وقع.
+  attempt       Int                @default(1)
+  stepOrder     Int
+  approverRole  CashApproverRole
+  status        CashApprovalStatus @default(PENDING)
+
+  reviewedBy String? // معرِّفُ مستخدمٍ — مرجعٌ خارجيٌّ لخدمة users، بلا FK
+  reviewedAt DateTime?
+  notes      String?   @db.Text // سببُ الرفض، أو ملاحظةُ الموافق
+
+  createdAt DateTime @default(now())
+
+  @@unique([transactionId, kind, attempt, stepOrder])
+  @@index([transactionId])
+  @@map("cash_approval_steps")
   @@schema("cashbox")
 }
 
