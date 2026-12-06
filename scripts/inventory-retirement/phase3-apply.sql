@@ -19,7 +19,8 @@ WITH cand AS (
   RETURNING c.id, cand."partCode", cand.wid, cand."inventoryItemId"
 )
 INSERT INTO public.audit_logs ("userId", username, action, resource, "resourceId", method, path, ip, metadata, "createdAt")
-SELECT NULL, NULL, 'PROSTHETICS_COMPONENT_LINKED_TO_WAREHOUSE', 'prosthesis_components', upd.id, 'SYSTEM', NULL, NULL,
+SELECT NULL, NULL, 'PROSTHETICS_COMPONENT_LINKED_TO_WAREHOUSE', 'prosthesis_components', upd.id, 'SYSTEM',
+       '/scripts/inventory-retirement/phase3-apply.sql', NULL,
        jsonb_build_object('partCode', upd."partCode", 'warehouseItemId', upd.wid,
                           'inventoryItemId', upd."inventoryItemId", 'trigger', 'INVENTORY_RETIREMENT_PHASE3'),
        NOW()
@@ -44,7 +45,8 @@ WITH src AS (
   RETURNING id, "componentId", "legacyInventoryRequestId"
 )
 INSERT INTO public.audit_logs ("userId", username, action, resource, "resourceId", method, path, ip, metadata, "createdAt")
-SELECT NULL, NULL, 'UNIDENTIFIED_PART_FROM_LEGACY_REQUEST', 'unidentified_parts', ins.id, 'SYSTEM', NULL, NULL,
+SELECT NULL, NULL, 'UNIDENTIFIED_PART_FROM_LEGACY_REQUEST', 'unidentified_parts', ins.id, 'SYSTEM',
+       '/scripts/inventory-retirement/phase3-apply.sql', NULL,
        jsonb_build_object('componentId', ins."componentId", 'legacyInventoryRequestId', ins."legacyInventoryRequestId",
                           'trigger', 'INVENTORY_RETIREMENT_PHASE3'),
        NOW()
