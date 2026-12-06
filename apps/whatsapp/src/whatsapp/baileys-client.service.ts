@@ -21,31 +21,62 @@ export class BaileysClientService implements OnModuleInit {
   private sock: any = null;
   private currentQrDataUrl: string | null = null;
   private connected = false;
+  // رقم الجيل: كل اتصال جديد يزيده، وأحداث أي اتصال أقدم تُتجاهَل — فلا يعيد اتصالٌ
+  // قديمٌ أُغلق وصلَ نفسه بجانب الجديد.
+  private generation = 0;
+  // محاولات متتالية رُفضت فيها جلسةٌ فارغة — للتمهّل لا للتوقف
+  private freshRejections = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
 
   async onModuleInit() {
     fs.mkdirSync(AUTH_DIR, { recursive: true });
     await this.connect();
   }
 
+  /** يمسح محتوى مجلد الجلسة (لا المجلد: هو نقطة ربط volume، وحذفه يرمي EBUSY) */
+  private clearSession() {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    for (const entry of fs.readdirSync(AUTH_DIR)) {
+      fs.rmSync(path.join(AUTH_DIR, entry), { recursive: true, force: true });
+    }
+  }
+
+  private scheduleReconnect(ms: number, why: string) {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.logger.log(`WhatsApp reconnect in ${Math.round(ms / 1000)}s (${why})`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect();
+    }, ms);
+  }
+
   private async connect() {
+    const gen = ++this.generation;
     try {
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+      const hadSession = !!state?.creds?.me;
       const { version } = await fetchLatestBaileysVersion();
+      if (gen !== this.generation) return; // بدأ اتصال أحدث خلال الانتظار
+      this.logger.log(`WhatsApp connecting (${hadSession ? 'saved session' : 'fresh session — QR expected'})`);
 
-      this.sock = makeWASocket({
+      const sock = makeWASocket({
         auth: state,
         version,
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
       });
+      this.sock = sock;
 
-      this.sock.ev.on('creds.update', saveCreds);
+      sock.ev.on('creds.update', saveCreds);
 
-      this.sock.ev.on('connection.update', async (update: any) => {
+      sock.ev.on('connection.update', async (update: any) => {
+        if (gen !== this.generation) return; // حدثٌ من اتصال قديم
         const { connection, lastDisconnect, qr } = update;
         if (qr) {
           try {
             this.currentQrDataUrl = await QRCode.toDataURL(qr);
+            this.freshRejections = 0;
+            this.logger.log('WhatsApp QR ready — waiting for scan');
           } catch (err) {
             this.logger.error(`QR encode failed: ${(err as any)?.message}`);
           }
@@ -53,21 +84,34 @@ export class BaileysClientService implements OnModuleInit {
         if (connection === 'open') {
           this.connected = true;
           this.currentQrDataUrl = null;
+          this.freshRejections = 0;
           this.logger.log('WhatsApp connected');
         }
         if (connection === 'close') {
           this.connected = false;
+          this.currentQrDataUrl = null;
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const loggedOut = statusCode === DisconnectReason.loggedOut;
-          this.logger.warn(`WhatsApp connection closed (loggedOut=${loggedOut}) — ${lastDisconnect?.error?.message ?? ''}`);
+          this.logger.warn(
+            `WhatsApp connection closed (status=${statusCode ?? '-'}, loggedOut=${loggedOut}) — ${lastDisconnect?.error?.message ?? ''}`,
+          );
           if (!loggedOut) {
-            await this.connect(); // انقطاع مؤقت — أعد الاتصال بنفس الجلسة
+            // انقطاع مؤقت — نعيد الوصل بنفس الجلسة
+            this.scheduleReconnect(3_000, 'temporary disconnect');
+            return;
           }
-          // لو سجّل خروج فعلياً، لازم مسح يدوي للمجلد + إعادة تشغيل الخدمة لمسح QR من جديد
+          // خرج الرقم (من الموبايل أو بزر الخروج) — الجلسة المحفوظة صارت بلا قيمة:
+          // نمسحها ونعيد الاتصال بجلسة فارغة فيظهر QR جديد. إن رُفضت حتى الجلسة
+          // الفارغة نتمهّل تدريجياً (حتى 5 دقائق) بدل حلقة سريعة.
+          try { this.clearSession(); } catch (e: any) { this.logger.error(`clear session failed: ${e?.message}`); }
+          if (!hadSession) this.freshRejections++;
+          const delay = Math.min(5 * 60_000, 5_000 * 2 ** Math.min(this.freshRejections, 6));
+          this.scheduleReconnect(delay, hadSession ? 'logged out — fresh session for a new QR' : `fresh session rejected x${this.freshRejections}`);
         }
       });
     } catch (err) {
       this.logger.error(`WhatsApp connect failed: ${(err as any)?.message}`);
+      if (gen === this.generation) this.scheduleReconnect(15_000, 'connect failed');
     }
   }
 
@@ -137,25 +181,27 @@ export class BaileysClientService implements OnModuleInit {
   // بقاعدة البيانات، بس ملفات جلسة واتساب المحلية (wa-auth)
   async logout(): Promise<void> {
     const old = this.sock;
+    // قبل أي شيء: أحداث الاتصال القديم تُتجاهَل، وأي إعادة وصل مجدولة تُلغى — وإلا
+    // أطلق إغلاقُه إعادةَ اتصالٍ تقطع على الاتصال الجديد وتمسح رمزه.
+    this.generation++;
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    try { old?.ev?.removeAllListeners?.('connection.update'); } catch { /* تجاهل */ }
     try {
       await old?.logout();
     } catch {
       /* تجاهل — الهدف الأساسي مسح الجلسة المحلية بكل الأحوال */
     }
-    // الاتصال القديم لا يعيد وصل نفسه بعد الخروج، فلا يتزامن اتصالان
-    try { old?.ev?.removeAllListeners?.('connection.update'); } catch { /* تجاهل */ }
+    try { old?.end?.(undefined); } catch { /* تجاهل */ }
     this.connected = false;
     this.currentQrDataUrl = null;
+    this.freshRejections = 0;
     try {
-      // يُمسح محتوى المجلد لا المجلد نفسه: هو نقطة ربط volume بالحاوية، وحذفها
-      // يرمي EBUSY — فكان الزر يرجع 500 ويتوقف قبل إنشاء QR جديد.
-      fs.mkdirSync(AUTH_DIR, { recursive: true });
-      for (const entry of fs.readdirSync(AUTH_DIR)) {
-        fs.rmSync(path.join(AUTH_DIR, entry), { recursive: true, force: true });
-      }
-    } finally {
-      // QR جديد بكل الأحوال، حتى لو تعذّر مسح ملف ما
-      await this.connect();
+      this.clearSession();
+    } catch (e: any) {
+      this.logger.error(`clear session on logout failed: ${e?.message}`);
     }
+    // QR جديد فوراً بجلسة فارغة، حتى لو تعذّر مسح ملف ما
+    this.logger.log('WhatsApp manual logout — reconnecting with a fresh session');
+    await this.connect();
   }
 }
