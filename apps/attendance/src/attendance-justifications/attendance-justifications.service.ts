@@ -36,6 +36,128 @@ export class AttendanceJustificationsService {
     }]));
   }
 
+  // ── ما تحتاجه الموارد البشرية لتُقرِّر ────────────────────────────────────
+
+  /**
+   * عددُ الإنذارات الفعّالة لكلِّ موظفٍ في الصفحة.
+   *
+   * يُعرَض عند إصدار إنذارٍ ليُعرَف أنه الثاني أو الثالث لا الأول — فقرارُ إنذارٍ
+   * على موظفٍ عنده اثنان ليس قرارَ إنذارٍ على من لا شيءَ عليه. والملغى لا يُعَدّ.
+   */
+  private async getActiveWarningCounts(employeeIds: string[]): Promise<Map<string, number>> {
+    if (employeeIds.length === 0) return new Map();
+    const rows = (await this.prisma.$queryRawUnsafe(
+      `SELECT "employeeId", COUNT(*)::int AS cnt
+       FROM users.employee_warnings
+       WHERE "employeeId" = ANY($1::text[]) AND status = 'ACTIVE'
+       GROUP BY "employeeId"`,
+      employeeIds,
+    ).catch(() => [])) as Array<{ employeeId: string; cnt: number }>;
+    return new Map(rows.map((r) => [r.employeeId, Number(r.cnt)]));
+  }
+
+  /**
+   * تفصيلُ دقائقِ اليوم كما استقرَّت بعد الإغلاق — لتَرى الموارد البشرية ما عولِج
+   * منها تلقائياً وما بقي لقرارها، لا رقماً واحداً لا يُعرَف كم منه قد عُولج.
+   *
+   * ومعه رصيدُ الشهر المتبقي: قرارُ الخصم على من نفد رصيدُه ليس كالقرار على من
+   * بقي له ساعة.
+   */
+  private async getAttendanceDetails(
+    records: Array<{ attendanceRecordId: string | null; employeeId: string }>,
+  ): Promise<Map<string, any>> {
+    const recordIds = [...new Set(records.map((r) => r.attendanceRecordId).filter(Boolean))] as string[];
+    if (recordIds.length === 0) return new Map();
+
+    const rows = (await this.prisma.$queryRawUnsafe(
+      `SELECT id, "employeeId", date,
+              COALESCE("lateMinutes", 0)                         AS late,
+              COALESCE("lateCompensatedMinutes", 0)              AS late_compensated,
+              COALESCE("tardinessOffsetMinutes", 0)              AS late_covered,
+              COALESCE("tardinessPendingDeductionMinutes", 0)    AS late_pending,
+              COALESCE("earlyLeaveMinutes", 0)                   AS early,
+              COALESCE("earlyLeaveOffsetMinutes", 0)             AS early_covered,
+              COALESCE("earlyLeavePendingDeductionMinutes", 0)   AS early_pending,
+              "clockInTime", "clockOutTime"
+       FROM attendance.attendance_records
+       WHERE id = ANY($1::text[])`,
+      recordIds,
+    ).catch(() => [])) as Array<any>;
+    if (rows.length === 0) return new Map();
+
+    // سعةُ الرصيد الشهري — من نوع الإجازة الساعية نفسِه، لا رقماً مكتوباً هنا
+    const typeRows = (await this.prisma.$queryRawUnsafe(
+      `SELECT id, COALESCE("maxHoursPerMonth", 2) AS max_hours
+       FROM leaves.leave_types WHERE code = 'HOURLY' AND "isActive" = true LIMIT 1`,
+    ).catch(() => [])) as Array<{ id: string; max_hours: number }>;
+    const monthlyBalance = Math.round(Number(typeRows[0]?.max_hours ?? 2) * 60);
+    const hourlyTypeId = typeRows[0]?.id ?? null;
+
+    // المستهلَكُ من الرصيد لكلِّ (موظف، شهر) ظاهرٍ في هذه الصفحة — باستعلامٍ واحد
+    const pairs = [...new Set(rows.map((r) => `${r.employeeId}|${new Date(r.date).toISOString().slice(0, 7)}`))];
+    const usedByPair = new Map<string, number>();
+    if (hourlyTypeId && pairs.length) {
+      const usedRows = (await this.prisma.$queryRawUnsafe(
+        `SELECT "employeeId", to_char("startDate", 'YYYY-MM') AS ym,
+                COALESCE(SUM("durationHours" * 60), 0)::int AS used
+         FROM leaves.leave_requests
+         WHERE "employeeId" = ANY($1::text[])
+           AND "isHourlyLeave" = true
+           AND status = 'APPROVED'
+           AND "leaveTypeId" = $2
+           AND "deletedAt" IS NULL
+         GROUP BY 1, 2`,
+        [...new Set(rows.map((r) => r.employeeId))], hourlyTypeId,
+      ).catch(() => [])) as Array<{ employeeId: string; ym: string; used: number }>;
+      for (const u of usedRows) usedByPair.set(`${u.employeeId}|${u.ym}`, Number(u.used));
+    }
+
+    return new Map(rows.map((r) => {
+      const ym = new Date(r.date).toISOString().slice(0, 7);
+      const used = usedByPair.get(`${r.employeeId}|${ym}`) ?? 0;
+      return [r.id, {
+        date: new Date(r.date).toISOString().slice(0, 10),
+        lateMinutes: Number(r.late),
+        compensatedMinutes: Number(r.late_compensated),   // المُمحى بالبقاء بعد الدوام
+        coveredByBalance: Number(r.late_covered),          // ما ستره الرصيد (سقفه 15 لليوم)
+        pendingDecision: Number(r.late_pending),           // ما بقي لقرار الموارد البشرية
+        earlyLeaveMinutes: Number(r.early),
+        earlyLeaveCoveredByBalance: Number(r.early_covered),
+        earlyLeavePendingDecision: Number(r.early_pending),
+        monthlyBalance,
+        balanceUsed: used,
+        balanceRemaining: Math.max(0, monthlyBalance - used),
+        clockIn: r.clockInTime ?? null,
+        clockOut: r.clockOutTime ?? null,
+      }];
+    }));
+  }
+
+  /**
+   * إثراءُ صفحةٍ من التبريرات بما يَلزم للقرار: اسمُ الموظف، وعددُ إنذاراته
+   * الفعّالة، وتفصيلُ دقائق يومه.
+   *
+   * ومصدرُه واحدٌ لكلِّ من يَعرض التبريرات — الموارد البشرية والمدير وصاحبُ
+   * الطلب — فلا تَتفرَّع نسخٌ تَتخلَّف إحداها عن الأخرى.
+   */
+  private async enrichJustifications(records: any[]): Promise<any[]> {
+    if (records.length === 0) return [];
+    const employeeIds = [...new Set(records.map((r: any) => r.employeeId))] as string[];
+    // الثلاثةُ للصفحة كلِّها دفعةً واحدة، لا استعلاماً لكل سطر
+    const [employeeMap, warningCounts, detailMap] = await Promise.all([
+      this.getEmployeeNames(employeeIds),
+      this.getActiveWarningCounts(employeeIds),
+      this.getAttendanceDetails(records),
+    ]);
+    return records.map((r: any) => ({
+      ...r,
+      statusLabelAr: this.getStatusLabelAr(r.status),
+      employee: employeeMap.get(r.employeeId) || null,
+      warningsCount: warningCounts.get(r.employeeId) ?? 0,
+      attendanceDetail: r.attendanceRecordId ? detailMap.get(r.attendanceRecordId) ?? null : null,
+    }));
+  }
+
   // ── Notification helpers ──────────────────────────────────────────
 
   private async notifyUser(
@@ -262,10 +384,7 @@ export class AttendanceJustificationsService {
       this.prisma.attendanceJustification.count({ where }),
     ]);
 
-    const employeeIds = [...new Set(records.map((r: any) => r.employeeId))] as string[];
-    const employeeMap = await this.getEmployeeNames(employeeIds);
-
-    const items = records.map((r: any) => ({ ...r, statusLabelAr: this.getStatusLabelAr(r.status), employee: employeeMap.get(r.employeeId) || null }));
+    const items = await this.enrichJustifications(records as any[]);
 
     return { items, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
   }
@@ -296,11 +415,9 @@ export class AttendanceJustificationsService {
       });
     }
 
-    const employeeMap = await this.getEmployeeNames([record.employeeId]);
+    const [enriched] = await this.enrichJustifications([record]);
     return {
-      ...record,
-      statusLabelAr: this.getStatusLabelAr(record.status),
-      employee: employeeMap.get(record.employeeId) || null,
+      ...enriched,
       // طلبُ الإجازة الذي احتجّ به الموظف — لتَرى الموارد البشرية أنه كان قد
       // قدّم ومتى، فتُفرِّق بين من نسي ومن قدّم ولم يُبَتَّ في طلبه بعد.
       leaveRequest: await this.getLeaveRequestBrief((record as any).leaveRequestId),
@@ -403,10 +520,7 @@ export class AttendanceJustificationsService {
       this.prisma.attendanceJustification.count({ where }),
     ]);
 
-    const employeeIds = [...new Set(records.map((r: any) => r.employeeId))] as string[];
-    const employeeMap = await this.getEmployeeNames(employeeIds);
-
-    const items = records.map((r: any) => ({ ...r, statusLabelAr: this.getStatusLabelAr(r.status), employee: employeeMap.get(r.employeeId) || null }));
+    const items = await this.enrichJustifications(records as any[]);
 
     return { items, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
   }

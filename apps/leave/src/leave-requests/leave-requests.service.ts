@@ -32,6 +32,24 @@ export class LeaveRequestsService {
     return `${get('year')}-${get('month')}-${get('day')}`;
   }
 
+  /**
+   * اللحظةُ الآن بتوقيت الشركة، بصيغة `YYYY-MM-DD HH:mm` — تُقارَن نصّاً.
+   *
+   * والمقارنةُ النصّيةُ على هذه الصيغة تُطابِق المقارنةَ الزمنيةَ تماماً لأن
+   * حقولَها بطولٍ ثابتٍ ومرتَّبةٌ من الأكبر إلى الأصغر. وبها نَسلم من بناءِ
+   * تاريخٍ من نصٍّ وتخمينِ منطقته الزمنية.
+   */
+  private static nowInLocalTz(): string {
+    const tz = process.env.COMPANY_TZ || 'Asia/Damascus';
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(new Date());
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+    return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
+  }
+
   // حساب عدد أيام الإجازة (يستثني العطل الرسمية وأيام العطلة الأسبوعية)
   private async calculateLeaveDays(
     startDate: Date,
@@ -275,6 +293,28 @@ export class LeaveRequestsService {
 
     if (durationMinutes <= 0) {
       throw new BadRequestException('endTime يجب أن يكون بعد startTime');
+    }
+
+    // لا إجازةَ ساعيةً عن وقتٍ مضى — قرارُ الإدارة 2026-12-07، ولا استثناءَ لأحد.
+    //
+    // وإجازةٌ تُسجَّل بعد الحدث تُلغي أثرَه بلا أثرٍ لها هي: لا تنبيهَ يبقى، ولا
+    // سببَ مكتوب، ولا توقيعَ أحد — وسطرُها في السجل لا يُفرَّق عن إجازةٍ قُدِّمت
+    // في وقتها. وطريقُ التصحيح الموثَّق هو التبرير: فيه الطالبُ والمديرُ والموارد
+    // البشريةُ وسببٌ مكتوبٌ وتاريخُ كلِّ قرار.
+    //
+    // والمقارنةُ بالدقيقة لا باليوم: الساعةُ الثانيةُ ظهراً لا تَقبل طلباً يبدأ
+    // الواحدة، وتَقبل ما يبدأ الثانيةَ فصاعداً.
+    //
+    // ولا يَمسُّ هذا الإجازاتِ التلقائيةَ التي تُنشِئها الإغلاقةُ اليومية عن يومٍ
+    // مضى: تلك تُكتَب بـSQL مباشرةً ولا تَمُرُّ من هنا.
+    const requestedStart = `${String(dto.date).slice(0, 10)} ${dto.startTime}`;
+    const nowLocal = LeaveRequestsService.nowInLocalTz();
+    if (requestedStart < nowLocal) {
+      throw new BadRequestException({
+        code: 'HOURLY_LEAVE_NOT_RETROACTIVE',
+        message: 'لا يمكن تقديم إجازة ساعية عن وقت مضى — ابدأ من الوقت الحالي فصاعداً',
+        details: { requestedStart, now: nowLocal },
+      });
     }
 
     const durationHours = durationMinutes / 60;

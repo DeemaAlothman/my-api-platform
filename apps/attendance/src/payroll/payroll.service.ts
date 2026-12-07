@@ -6,6 +6,18 @@ import { sendExcel } from '../common/utils/excel.util';
 
 @Injectable()
 export class PayrollService {
+  /**
+   * أقصى ما يَستره الرصيدُ الشهريُّ من تأخيرِ يومٍ واحد — قرارُ الإدارة 2026-12-07.
+   *
+   * وهو نفسُ `GRACE_PERIOD_MINUTES` الذي يُمحى به التأخيرُ بالبقاء بعد الدوام، عن
+   * قصد: ما يُمحى بالعمل هو ما يُستَر بالرصيد. وبقيا ثابتين منفصلين لأنهما قاعدتان
+   * مختلفتان قد تَفترقان يوماً، فلا يُغيَّر أحدُهما ظنّاً أنه الآخر.
+   *
+   * ⚠️ مكتوبٌ مرّتين — هنا، وفي `daily-closure.service.ts` حيث يُستهلَك الرصيدُ
+   * يومياً. فليُغيَّرا معاً، وإلا اختلفت الشاشةُ عن كشف الراتب.
+   */
+  private static readonly DAILY_LATE_POOL_CAP = 15;
+
   constructor(private prisma: PrismaService) {}
 
   // ==================== Generate ====================
@@ -695,7 +707,23 @@ export class PayrollService {
       });
 
       for (const ev of poolEvents) {
-        const consumed = Math.min(ev.minutes, remainingPoolMinutes);
+        // قرارُ الإدارة 2026-12-07: ما يَستره الرصيدُ من حدثٍ واحد —
+        //   • تأخيرٌ: أول ربع ساعةٍ من يومه فحسب (حدثُ التأخير واحدٌ لكل يوم)
+        //   • انصرافٌ مبكر: لا شيءَ إطلاقاً، ويَشمل نقصَ الوردية المرنة عن حدِّها الأدنى
+        //   • إجازةٌ ساعيةٌ يدوية: كلُّها، بلا تغيير
+        //
+        // والفائضُ عن ذلك يَخرج إلى `*OverLimitMinutes` فيُحسَم دقيقةً بدقيقة —
+        // وهو عينُ ما تُبرِّره الموارد البشرية، فإن اعتُمد تبريرُه صُفِّر اليومُ كلُّه
+        // قبل الوصول إلى هنا عبر `justifiedAutoLeaveDates`.
+        //
+        // ⚠️ السقفُ نفسُه مكتوبٌ في `daily-closure.service.ts` حيث يُستهلَك الرصيدُ
+        // يومياً. فليُغيَّرا معاً، وإلا اختلفت الشاشةُ عن كشف الراتب.
+        const poolEligible = ev.type === 'LATE'
+          ? Math.min(ev.minutes, PayrollService.DAILY_LATE_POOL_CAP)
+          : ev.type === 'EARLY'
+            ? 0
+            : ev.minutes;
+        const consumed = Math.min(poolEligible, remainingPoolMinutes);
         remainingPoolMinutes -= consumed;
         const overflow = ev.minutes - consumed;
         if (ev.type === 'LATE') {
