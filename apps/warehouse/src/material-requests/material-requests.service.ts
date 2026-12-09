@@ -1,13 +1,15 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { InventoryCountsService } from '../inventory-counts/inventory-counts.service';
 import {
   CreateMaterialRequestDto, ApproveMaterialRequestDto, RejectMaterialRequestDto, IssueMaterialRequestDto,
-  CreateFromPartCodeDto,
+  CreateFromPartCodeDto, ReviseMaterialRequestDto,
 } from './dto/material-request.dto';
 
 @Injectable()
 export class MaterialRequestsService {
+  private readonly logger = new Logger(MaterialRequestsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly inventoryCounts: InventoryCountsService,
@@ -64,9 +66,18 @@ export class MaterialRequestsService {
   async create(dto: CreateMaterialRequestDto, userId: string) {
     const warehouse = await this.prisma.warehouse.findUnique({ where: { id: dto.warehouseId } });
     if (!warehouse) throw new NotFoundException({ code: 'WAREHOUSE_NOT_FOUND', message: 'المستودع غير موجود' });
-    if (!dto.items?.length) throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'لازم بند واحد على الأقل' });
+    // بندٌ واحدٌ على الأقل، أو ملاحظةٌ تَصف المطلوب بالكلام. ومن لا يَعرف اسمَ
+    // المادة في الكتالوج يَكتبها، ويُحوِّلها أمينُ المستودع أصنافاً عند التصحيح.
+    const hasItems = !!dto.items?.length;
+    const hasNotes = !!dto.notes?.trim();
+    if (!hasItems && !hasNotes) {
+      throw new BadRequestException({
+        code: 'ITEMS_OR_NOTES_REQUIRED',
+        message: 'لازم بند واحد على الأقل، أو اكتب في الملاحظات وصف المطلوب',
+      });
+    }
 
-    for (const it of dto.items) {
+    for (const it of dto.items ?? []) {
       const item = await this.prisma.item.findFirst({ where: { id: it.itemId, deletedAt: null } });
       if (!item) throw new BadRequestException({ code: 'ITEM_NOT_FOUND', message: `الصنف غير موجود: ${it.itemId}` });
     }
@@ -83,7 +94,7 @@ export class MaterialRequestsService {
             departmentId: dto.departmentId,
             requestedByUserId: userId,
             notes: dto.notes,
-            items: { create: dto.items.map((it) => ({ itemId: it.itemId, requestedQty: it.requestedQty })) },
+            items: { create: (dto.items ?? []).map((it) => ({ itemId: it.itemId, requestedQty: it.requestedQty })) },
           },
           include: { items: { include: { item: true } } },
         });
@@ -94,6 +105,133 @@ export class MaterialRequestsService {
       }
     }
     throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'فشل توليد رقم الطلب' });
+  }
+
+  /**
+   * تصحيحُ أمينِ المستودع للطلب قبل اعتماده.
+   *
+   * الموظفُ يَطلب بالاسم الذي يَعرفه، والمادةُ في الكتالوج باسمٍ آخر. فيُصحَّح
+   * الصنفُ بدل أن يُرَدَّ الطلبُ ويُعاد تقديمُه — ويُضاف ما نقص بنداً جديداً.
+   *
+   * 🔴 ولا حذف: بندٌ طلبه الموظفُ يبقى في طلبه. والمنعُ بأن الحقلَ غيرُ موجودٍ
+   * في الطلب أصلاً، لا بشرطٍ يُفحَص فيُنسى يوماً.
+   *
+   * 🔴 ولا تُمَسُّ الكمية: تبقى كما طلبها صاحبُها. يُصحَّح الصنفُ وحدَه.
+   *
+   * وقبل الاعتماد وحدَه — فلا حجزَ وقع بعد، ولا كميةَ تتحرَّك بهذا التصحيح.
+   */
+  async revise(id: string, dto: ReviseMaterialRequestDto, performedByUserId: string) {
+    const request = await this.findOne(id);
+    if (request.status !== 'SUBMITTED') {
+      throw new BadRequestException({
+        code: 'REQUEST_NOT_EDITABLE',
+        message: 'التصحيح قبل الاعتماد فقط — الطلب حالته ' + request.status,
+      });
+    }
+
+    const updates = dto.updates ?? [];
+    const additions = dto.additions ?? [];
+    if (!updates.length && !additions.length) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'ما في شي للتصحيح' });
+    }
+
+    // كلُّ صنفٍ يُفحَص قبل أيِّ كتابة، فلا يُصحَّح بندٌ ثم يَسقط الذي بعده
+    const itemIds = [...new Set([...updates.map((u) => u.itemId), ...additions.map((a) => a.itemId)])];
+    const items = await this.prisma.item.findMany({
+      where: { id: { in: itemIds }, deletedAt: null },
+      select: { id: true, name: true, nameAr: true },
+    });
+    const itemById = new Map(items.map((i) => [i.id, i]));
+    for (const wanted of itemIds) {
+      if (!itemById.has(wanted)) {
+        throw new BadRequestException({ code: 'ITEM_NOT_FOUND', message: `الصنف غير موجود: ${wanted}` });
+      }
+    }
+
+    const lineById = new Map(request.items.map((l: any) => [l.id, l]));
+    for (const u of updates) {
+      if (!lineById.has(u.lineId)) {
+        throw new BadRequestException({
+          code: 'LINE_NOT_FOUND', message: `سطر الطلب غير موجود: ${u.lineId}`,
+        });
+      }
+    }
+
+    const changes: any[] = [];
+
+    await this.prisma.$transaction(async (tx) => {
+      for (const u of updates) {
+        const line: any = lineById.get(u.lineId);
+        if (line.itemId === u.itemId) continue; // لا تصحيحَ إلى نفسه
+
+        const oldItem: any = line.item;
+        const oldName = oldItem?.nameAr || oldItem?.name || null;
+
+        await tx.materialRequestItem.update({
+          where: { id: line.id },
+          data: {
+            itemId: u.itemId,
+            // يُكتَب مرةً واحدةً عند أول تصحيح: تصحيحٌ ثانٍ لا يَمحو ما طلبه الموظف
+            ...(line.originalItemId ? {} : {
+              originalItemId: line.itemId,
+              originalItemName: oldName,
+            }),
+          },
+        });
+
+        const newItem = itemById.get(u.itemId)!;
+        changes.push({
+          type: 'ITEM_CORRECTED',
+          lineId: line.id,
+          fromItemId: line.itemId, fromItemName: oldName,
+          toItemId: u.itemId, toItemName: newItem.nameAr || newItem.name,
+          requestedQty: String(line.requestedQty),
+        });
+      }
+
+      for (const a of additions) {
+        const added = await tx.materialRequestItem.create({
+          data: {
+            materialRequestId: id,
+            itemId: a.itemId,
+            requestedQty: a.requestedQty,
+            addedByUserId: performedByUserId,
+          },
+        });
+        const it = itemById.get(a.itemId)!;
+        changes.push({
+          type: 'ITEM_ADDED',
+          lineId: added.id,
+          toItemId: a.itemId, toItemName: it.nameAr || it.name,
+          requestedQty: String(a.requestedQty),
+        });
+      }
+
+      if (changes.length) {
+        await tx.materialRequest.update({
+          where: { id },
+          data: { editedByUserId: performedByUserId, editedAt: new Date() },
+        });
+      }
+    });
+
+    // الأثرُ بقيمتَيه — من ماذا إلى ماذا. والمُعترِضُ القائمُ يُسجِّل ما أُرسِل
+    // لا ما كان، فلا يُغني عن هذا: بعد شهرٍ يُسأل «ماذا طلب الموظفُ أصلاً».
+    if (changes.length) {
+      await this.prisma.$executeRawUnsafe(
+        `INSERT INTO public.audit_logs
+           ("userId", username, action, resource, "resourceId", method, path, metadata, "targetName", "createdAt")
+         VALUES ($1, NULL, 'MATERIAL_REQUEST_REVISED', 'warehouse', $2, 'PATCH', $3, $4::jsonb, $5, NOW())`,
+        performedByUserId, id,
+        `/api/v1/warehouse/material-requests/${id}/revise`,
+        JSON.stringify({ documentNo: request.documentNo, changes }),
+        request.documentNo,
+      ).catch((e) => {
+        this.logger.error(`تسجيل تصحيح الطلب ${request.documentNo} فشل: ${e?.message ?? e}`);
+      });
+    }
+
+    return this.findOne(id);
   }
 
   // 2) اعتماد المسؤول اللوجستي/المستودع → يحجز فوراً بقدر المتاح (كامل أو جزئي)

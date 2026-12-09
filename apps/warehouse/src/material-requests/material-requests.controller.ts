@@ -1,8 +1,8 @@
-import { Controller, Get, Post, Body, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { MaterialRequestsService } from './material-requests.service';
 import {
   CreateMaterialRequestDto, ApproveMaterialRequestDto, RejectMaterialRequestDto, IssueMaterialRequestDto,
-  CreateFromPartCodeDto,
+  CreateFromPartCodeDto, ReviseMaterialRequestDto,
 } from './dto/material-request.dto';
 import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard, InternalAuthGuard } from '@shared';
@@ -65,6 +65,14 @@ export class MaterialRequestsController {
   @Permission(PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_CREATE)
   create(@Body() dto: CreateMaterialRequestDto, @User() user: any) {
     return this.service.create(dto, user.userId);
+  }
+
+  // تصحيحُ الصنف قبل الاعتماد — لأمين المستودع، بصلاحية الاعتماد نفسِها.
+  // ولا حذفَ فيه ولا مساسَ بالكميات المطلوبة.
+  @Patch(':id/revise')
+  @Permission(PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_APPROVE)
+  revise(@Param('id') id: string, @Body() dto: ReviseMaterialRequestDto, @User() user: any) {
+    return this.service.revise(id, dto, user.userId);
   }
 
   @Post(':id/approve')

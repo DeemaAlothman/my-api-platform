@@ -285,6 +285,14 @@ model MaterialRequest {
   createdAt         DateTime              @default(now())
   updatedAt         DateTime              @updatedAt
 
+  // تصحيحُ أمينِ المستودع للطلب قبل اعتماده: الموظفُ يَطلب بالاسم الذي يَعرفه،
+  // والمادةُ مسجَّلةٌ في الكتالوج باسمٍ آخر — فيُصحَّح الاسمُ بدل أن يُرَدَّ الطلبُ
+  // ويُعاد تقديمُه.
+  //
+  // وفارغان في كلِّ طلبٍ لم يُمَسّ، وهو الأصل: الطلباتُ القائمةُ كلُّها غيرُ معدَّلة.
+  editedByUserId String?
+  editedAt       DateTime?
+
   items MaterialRequestItem[]
 
   @@index([status])
@@ -304,6 +312,18 @@ model MaterialRequestItem {
   requestedQty Decimal @db.Decimal(18, 3)
   approvedQty  Decimal @default(0) @db.Decimal(18, 3)
   issuedQty    Decimal @default(0) @db.Decimal(18, 3)
+
+  // ما طلبه الموظفُ قبل أن يُصحِّحه أمينُ المستودع — يُكتَب مرةً واحدةً عند أول
+  // تصحيح، فتصحيحٌ ثانٍ لا يَمحو الأصل.
+  //
+  // والاسمُ يُحفَظ نصّاً لا مرجعاً: هو شهادةٌ على ما طُلِب يومَها، فلا يتبدَّل
+  // إن أُعيدت تسميةُ الصنف بعد شهر. والكميةُ لا تُمَسّ إطلاقاً — تبقى كما طلبها.
+  originalItemId   String?
+  originalItemName String?
+
+  // فارغٌ = بندٌ من طلب الموظف. ومملوءٌ = أضافه أمينُ المستودع عند التصحيح،
+  // فيُعرَف أنه ليس مما طلبه صاحبُ الطلب.
+  addedByUserId String?
 
   @@index([materialRequestId])
   @@map("material_request_items")

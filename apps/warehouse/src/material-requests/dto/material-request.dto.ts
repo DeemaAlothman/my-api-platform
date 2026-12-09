@@ -13,10 +13,20 @@ export class CreateMaterialRequestDto {
   @IsOptional() @IsString() departmentId?: string;
   @IsOptional() @IsString() notes?: string;
 
+  /**
+   * البنودُ اختياريةٌ متى كانت الملاحظاتُ مكتوبة.
+   *
+   * فمن لا يَعرف اسمَ المادة في الكتالوج يَصفها بالكلام، ويُحوِّلها أمينُ
+   * المستودع إلى أصنافٍ عند تصحيح الطلب. وكان يُرَدُّ طلبُه قبلُ فيَترك المحاولة
+   * أو يُسجِّل صنفاً خاطئاً ليَمُرّ.
+   *
+   * والشرطُ يُفحَص في الخدمة لا هنا، ليَذكر أيُّهما نقص.
+   */
+  @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => MaterialRequestItemInputDto)
-  items: MaterialRequestItemInputDto[];
+  items?: MaterialRequestItemInputDto[];
 }
 
 export class ApproveItemInputDto {
@@ -35,6 +45,40 @@ export class ApproveMaterialRequestDto {
 
 export class RejectMaterialRequestDto {
   @IsOptional() @IsString() reason?: string;
+}
+
+// ── تصحيح أمين المستودع ─────────────────────────────────────────────────────
+//
+// 🔴 لا حقلَ للحذف هنا، ولن يُضاف: بندٌ طلبه الموظفُ يبقى في طلبه. والمنعُ
+// بغياب الحقل لا بشرطٍ يُفحَص — فلا سبيلَ إلى حذفٍ أصلاً.
+//
+// ولا كميةَ في `updates`: الكميةُ تبقى كما طلبها صاحبُ الطلب. يُصحَّح الصنفُ
+// وحدَه، وما نقص يُضاف بنداً جديداً بكميته.
+
+export class ReviseItemInputDto {
+  /** معرِّفُ سطرِ الطلب (`MaterialRequestItem.id`) لا معرِّفُ الصنف. */
+  @IsString() @IsNotEmpty() lineId: string;
+  /** الصنفُ الصحيح من الكتالوج. */
+  @IsString() @IsNotEmpty() itemId: string;
+}
+
+export class ReviseAdditionInputDto {
+  @IsString() @IsNotEmpty() itemId: string;
+  @Type(() => Number) @IsNumber() @Min(0.001) requestedQty: number;
+}
+
+export class ReviseMaterialRequestDto {
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ReviseItemInputDto)
+  updates?: ReviseItemInputDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ReviseAdditionInputDto)
+  additions?: ReviseAdditionInputDto[];
 }
 
 export class IssueItemInputDto {
