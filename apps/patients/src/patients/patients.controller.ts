@@ -61,10 +61,17 @@ export class PatientsController {
 
   // ── Patients ──────────────────────────────────────────────────────
 
+  // فحصُ المريض المشابه قبل الحفظ — تنبيهٌ لا مَنع. والمعاييرُ كلُّها اختيارية،
+  // وتُجمَع بـOR: مطابقةُ الاسم الكامل، أو الهاتف، أو رقم الهوية.
   @Get('check-duplicate')
   @Permission(PERMISSIONS.CLINIC_PATIENTS.VIEW)
-  checkDuplicate(@Query('idNumber') idNumber: string) {
-    return this.service.checkDuplicate(idNumber);
+  checkDuplicate(
+    @Query('idNumber') idNumber?: string,
+    @Query('firstName') firstName?: string,
+    @Query('lastName') lastName?: string,
+    @Query('phone') phone?: string,
+  ) {
+    return this.service.checkDuplicate({ idNumber, firstName, lastName, phone });
   }
 
   // تصدير قائمة المرضى إلى Excel — كل المرضى، أو ضمن مدى تاريخ إنشاء محدد (from/to اختياريان)

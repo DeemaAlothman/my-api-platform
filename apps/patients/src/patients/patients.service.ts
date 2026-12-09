@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import type { Response } from 'express';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreatePatientDto } from './dto/create-patient.dto';
@@ -13,9 +13,61 @@ const PHYSIO_URL = process.env.PHYSIO_SERVICE_URL || 'http://clinical-physio:401
 const PROSTHETICS_URL = process.env.PROSTHETICS_SERVICE_URL || 'http://clinical-prosthetics:4011';
 const APPOINTMENTS_URL = process.env.APPOINTMENTS_SERVICE_URL || 'http://appointments:4013';
 
+/**
+ * توحيدُ الاسم قبل المقارنة — تُكتَب الهمزاتُ والتاءُ المربوطةُ والألفُ المقصورةُ
+ * بصورٍ شتّى لنفس الاسم، فمقارنةٌ حرفيةٌ تُمرِّر «أحمد» و«احمد» كشخصين.
+ *
+ * والتوحيدُ للمقارنة وحدَها: الاسمُ يُخزَّن ويُعرَض كما كتبه صاحبُه، ولا يُعدَّل.
+ *
+ * `$ALIAS$` يُستبدَل بتعبير العمود عند الاستعمال.
+ */
+const NORMALIZED_NAME_SQL = `
+  TRIM(REGEXP_REPLACE(
+    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+      REGEXP_REPLACE(LOWER($ALIAS$), '[أإآٱ]', 'ا', 'g'),
+    'ة', 'ه'), 'ى', 'ي'), 'ؤ', 'و'), 'ئ', 'ي'), 'ـ', ''),
+    '\\s+', ' ', 'g'))`;
+
+/**
+ * توحيدُ الهاتف: تُنزَع كلُّ علامةٍ غيرِ رقمية، ثم تُؤخذ آخرُ تسعِ خاناتٍ —
+ * فيَستوي `0912345678` و`+963912345678` و`00963 912 345 678`.
+ *
+ * وتسعُ خاناتٍ هي ما يَبقى بعد رمز الدولة والصفر في الأرقام السورية، جوّالاً
+ * كان أو أرضياً.
+ */
+const NORMALIZED_PHONE_SQL = `RIGHT(REGEXP_REPLACE(COALESCE($ALIAS$, ''), '[^0-9]', '', 'g'), 9)`;
+
+const sqlFor = (template: string, alias: string) => template.split('$ALIAS$').join(alias);
+
+/** نافذةُ منعِ الحفظ المكرَّر — دقيقةٌ واحدة. */
+const DUPLICATE_WINDOW_MS = 60_000;
+
 @Injectable()
 export class PatientsService {
+  // استعلاما التشابه مغلَّفان بـ`catch` يُرجِع فارغاً — وفارغٌ يُقرَأ «لا شبيه»
+  // لا «تعذَّر السؤال». فكلُّ فشلٍ يُكتَب هنا بنصِّه، وإلا عَمِل المنعُ على لا شيء
+  // ولم يَشكُ أحد.
+  private readonly logger = new Logger(PatientsService.name);
+
   constructor(private prisma: PrismaService) {}
+
+  /** نفسُ التوحيد المطبَّق في SQL، لتوليد قيمةِ المقارنة من المُدخَل. */
+  private static normalizeName(firstName?: string, lastName?: string): string {
+    return `${firstName ?? ''} ${lastName ?? ''}`
+      .toLowerCase()
+      .replace(/[أإآٱ]/g, 'ا')
+      .replace(/ة/g, 'ه')
+      .replace(/ى/g, 'ي')
+      .replace(/ؤ/g, 'و')
+      .replace(/ئ/g, 'ي')
+      .replace(/ـ/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  private static normalizePhone(phone?: string): string {
+    return (phone ?? '').replace(/[^0-9]/g, '').slice(-9);
+  }
 
   // إشعار خدمات العلاج الفيزيائي والأطراف الصناعية بحذف المريض لحذف حالاتهم المرتبطة (حذف ناعم)
   private async cascadeDeleteRelatedCases(patientId: string): Promise<void> {
@@ -40,6 +92,48 @@ export class PatientsService {
     return `P-${year}-${String(seq).padStart(4, '0')}`;
   }
 
+  /**
+   * حمايةٌ من الحفظ مرتين: نقرةٌ مزدوجةٌ أو شبكةٌ بطيئةٌ تُرسِل الطلبَ نفسَه مرّتين،
+   * فيُنشَأ مريضان بنفس الاسم والهاتف لا يُفرَّق بينهما إلا بالرقم.
+   *
+   * والشرطُ ضيِّقٌ عمداً — **نفسُ المستخدِم، ونفسُ الاسم الكامل، ونفسُ الهاتف،
+   * خلال دقيقة**. فتوأمان أو أخَوان على هاتف الأهل يَختلفان في الاسم، ومريضان
+   * بنفس الاسم تماماً يُسجَّلان على مهلٍ أطولَ من دقيقة.
+   *
+   * ولو وقع المنعُ خطأً فلا شيءَ يُفقَد: الطلبُ يُرَدُّ بمعرِّف المريض الذي
+   * أُنشئ قبل لحظة، فتَفتحه الواجهةُ بدل أن تُنشئ ثانياً.
+   */
+  private async assertNotJustCreated(dto: CreatePatientDto, userId: string) {
+    const normName = PatientsService.normalizeName(dto.firstName, dto.lastName);
+    const normPhone = PatientsService.normalizePhone(dto.phone);
+    if (!normName) return;
+
+    const rows = (await this.prisma.$queryRawUnsafe<Array<{ id: string; patientNumber: string }>>(
+      `SELECT p.id, p."patientNumber"
+       FROM clinic_patients.patients p
+       WHERE p."deletedAt" IS NULL
+         AND p."createdBy" = $1
+         AND p."createdAt" >= $2
+         AND ${sqlFor(NORMALIZED_NAME_SQL, `p."firstName" || ' ' || p."lastName"`)} = $3
+         AND ${sqlFor(NORMALIZED_PHONE_SQL, 'p.phone')} = $4
+       ORDER BY p."createdAt" DESC
+       LIMIT 1`,
+      userId, new Date(Date.now() - DUPLICATE_WINDOW_MS), normName, normPhone,
+    ).catch((e) => {
+      this.logger.error(`فحص التكرار خلال دقيقة فشل — المنع لم يُطبَّق: ${e?.message ?? e}`);
+      return [];
+    })) as Array<{ id: string; patientNumber: string }>;
+
+    if (rows[0]) {
+      throw new ConflictException({
+        code: 'DUPLICATE_PATIENT',
+        message: 'تم إنشاء هذا المريض قبل قليل',
+        patientId: rows[0].id,
+        patientNumber: rows[0].patientNumber,
+      });
+    }
+  }
+
   async create(dto: CreatePatientDto, userId: string) {
     if (dto.idNumber) {
       const existing = await this.prisma.patient.findFirst({
@@ -49,6 +143,8 @@ export class PatientsService {
         throw new ConflictException('مريض بهذا رقم الهوية موجود مسبقاً');
       }
     }
+
+    await this.assertNotJustCreated(dto, userId);
 
     if (dto.cityId) {
       const city = await this.prisma.city.findUnique({ where: { id: dto.cityId } });
@@ -381,12 +477,92 @@ export class PatientsService {
     });
   }
 
-  async checkDuplicate(idNumber: string) {
-    const patient = await this.prisma.patient.findFirst({
-      where: { idNumber, deletedAt: null },
-      select: { id: true, patientNumber: true, firstName: true, lastName: true },
-    });
-    return { exists: !!patient, patient: patient || null };
+  /**
+   * فحصُ المريض المشابه قبل الحفظ — **تنبيهٌ لا مَنع**.
+   *
+   * فقد يَتشابه اسمان حقّاً، وقد يَشترك إخوةٌ في هاتف الأهل. والقرارُ لمن
+   * يُسجِّل: يَفتح الموجودَ أو يُنشئ جديداً. ولذلك لا يُرَدُّ خطأٌ هنا أبداً.
+   *
+   * والمطابقةُ بعد توحيدِ الهمزات والتاء المربوطة والمسافات، وبعد نزعِ رمزِ
+   * الدولة والصفر من الهاتف.
+   *
+   * ويَبقى حقلُ `patient` في الردِّ كما كان — فواجهةٌ تَقرأه اليوم تبقى عاملة.
+   */
+  async checkDuplicate(params: {
+    idNumber?: string;
+    firstName?: string;
+    lastName?: string;
+    phone?: string;
+  }) {
+    const byId = params.idNumber
+      ? await this.prisma.patient.findFirst({
+          where: { idNumber: params.idNumber, deletedAt: null },
+          select: {
+            id: true, patientNumber: true, firstName: true, lastName: true,
+            phone: true, dateOfBirth: true,
+          },
+        })
+      : null;
+
+    const normName = PatientsService.normalizeName(params.firstName, params.lastName);
+    const normPhone = PatientsService.normalizePhone(params.phone);
+
+    // الاسمُ يُطابَق كاملاً لا جزءاً: اسمٌ أولُ وحدَه يُخرِج عشراتٍ لا تُفيد
+    const wantName = !!(params.firstName && params.lastName && normName);
+    const wantPhone = normPhone.length >= 6;
+
+    let matches: any[] = [];
+    if (wantName || wantPhone) {
+      const conds: string[] = [];
+      const args: any[] = [];
+      if (wantName) {
+        args.push(normName);
+        conds.push(`${sqlFor(NORMALIZED_NAME_SQL, `p."firstName" || ' ' || p."lastName"`)} = $${args.length}`);
+      }
+      if (wantPhone) {
+        args.push(normPhone);
+        conds.push(`${sqlFor(NORMALIZED_PHONE_SQL, 'p.phone')} = $${args.length}`);
+      }
+
+      matches = (await this.prisma.$queryRawUnsafe(
+        `SELECT p.id, p."patientNumber",
+                TRIM(p."firstName" || ' ' || p."lastName") AS "fullName",
+                p.phone, p."dateOfBirth",
+                ${wantName ? `(${sqlFor(NORMALIZED_NAME_SQL, `p."firstName" || ' ' || p."lastName"`)} = $1)` : 'false'} AS "nameMatch",
+                ${wantPhone ? `(${sqlFor(NORMALIZED_PHONE_SQL, 'p.phone')} = $${args.length})` : 'false'} AS "phoneMatch"
+         FROM clinic_patients.patients p
+         WHERE p."deletedAt" IS NULL AND (${conds.join(' OR ')})
+         ORDER BY p."createdAt" DESC
+         LIMIT 20`,
+        ...args,
+      ).catch((e) => {
+        this.logger.error(`فحص المريض المشابه فشل — رُدَّت نتيجةٌ فارغة: ${e?.message ?? e}`);
+        return [];
+      })) as any[];
+    }
+
+    // المطابَقُ برقم الهوية يُقدَّم ولا يُكرَّر
+    if (byId && !matches.some((m) => m.id === byId.id)) {
+      matches.unshift({
+        id: byId.id,
+        patientNumber: byId.patientNumber,
+        fullName: `${byId.firstName} ${byId.lastName}`.trim(),
+        phone: byId.phone,
+        dateOfBirth: byId.dateOfBirth,
+        nameMatch: false,
+        phoneMatch: false,
+        idMatch: true,
+      });
+    }
+
+    return {
+      exists: matches.length > 0 || !!byId,
+      matches,
+      // الشكلُ القديم، يبقى لمن يقرؤه
+      patient: byId
+        ? { id: byId.id, patientNumber: byId.patientNumber, firstName: byId.firstName, lastName: byId.lastName }
+        : null,
+    };
   }
 
   // ── Documents ─────────────────────────────────────────────────────
