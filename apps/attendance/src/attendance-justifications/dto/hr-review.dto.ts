@@ -10,10 +10,10 @@ export class HrReviewDto {
    * `SALARY` هو السلوكُ القائم (خصمُ وقتٍ يترجمه الراتب)، وهو الافتراضُ حين
    * يُغفَل الحقل — فالطلباتُ القديمة تبقى على ما كانت.
    */
-  @IsOptional() @IsIn(['SALARY', 'ANNUAL_LEAVE'])
-  deductFrom?: 'SALARY' | 'ANNUAL_LEAVE';
+  @IsOptional() @IsIn(['SALARY', 'ANNUAL_LEAVE', 'SICK_LEAVE'])
+  deductFrom?: 'SALARY' | 'ANNUAL_LEAVE' | 'SICK_LEAVE';
 
-  /** يومٌ أو نصفُ يوم — مع `ANNUAL_LEAVE` وحدَه */
+  /** يومٌ أو نصفُ يوم — مع رصيدٍ (سنويٍّ أو مرضيٍّ) وحدَه */
   @IsOptional() @IsNumber() @IsIn([0.5, 1])
   leaveDays?: number;
 

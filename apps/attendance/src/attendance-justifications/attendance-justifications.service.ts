@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateAttendanceJustificationDto } from './dto/create-attendance-justification.dto';
 import { ManagerReviewDto } from './dto/manager-review.dto';
 import { HrReviewDto } from './dto/hr-review.dto';
+import { BulkHrReviewDto, BulkManagerReviewDto } from './dto/bulk-review.dto';
 
 @Injectable()
 export class AttendanceJustificationsService {
@@ -140,22 +141,28 @@ export class AttendanceJustificationsService {
    * ومصدرُه واحدٌ لكلِّ من يَعرض التبريرات — الموارد البشرية والمدير وصاحبُ
    * الطلب — فلا تَتفرَّع نسخٌ تَتخلَّف إحداها عن الأخرى.
    */
-  private async enrichJustifications(records: any[]): Promise<any[]> {
+  private async enrichJustifications(records: any[], hideWarningsCount = false): Promise<any[]> {
     if (records.length === 0) return [];
     const employeeIds = [...new Set(records.map((r: any) => r.employeeId))] as string[];
     // الثلاثةُ للصفحة كلِّها دفعةً واحدة، لا استعلاماً لكل سطر
     const [employeeMap, warningCounts, detailMap] = await Promise.all([
       this.getEmployeeNames(employeeIds),
-      this.getActiveWarningCounts(employeeIds),
+      // لا يُسأل عن الإنذارات أصلاً حين لا تُعرَض — فلا استعلامَ بلا قارئ
+      hideWarningsCount ? Promise.resolve(new Map<string, number>()) : this.getActiveWarningCounts(employeeIds),
       this.getAttendanceDetails(records),
     ]);
-    return records.map((r: any) => ({
-      ...r,
-      statusLabelAr: this.getStatusLabelAr(r.status),
-      employee: employeeMap.get(r.employeeId) || null,
-      warningsCount: warningCounts.get(r.employeeId) ?? 0,
-      attendanceDetail: r.attendanceRecordId ? detailMap.get(r.attendanceRecordId) ?? null : null,
-    }));
+    return records.map((r: any) => {
+      const row: any = {
+        ...r,
+        statusLabelAr: this.getStatusLabelAr(r.status),
+        employee: employeeMap.get(r.employeeId) || null,
+        attendanceDetail: r.attendanceRecordId ? detailMap.get(r.attendanceRecordId) ?? null : null,
+      };
+      // عددُ إنذاراته لا يُعرَض له: رقمٌ يراه عن نفسِه بلا سياقٍ ولا شرحٍ يُقلِق
+      // ولا يُفيد، وقرارُ الإنذار ليس قرارَه. ويبقى لمن يُقرِّر.
+      if (!hideWarningsCount) row.warningsCount = warningCounts.get(r.employeeId) ?? 0;
+      return row;
+    });
   }
 
   // ── Notification helpers ──────────────────────────────────────────
@@ -355,14 +362,19 @@ export class AttendanceJustificationsService {
   async findAll(filters?: {
     employeeId?: string;
     status?: string;
+    alertType?: string[];
     dateFrom?: string;
     dateTo?: string;
     page?: number | string;
     limit?: number | string;
+    /** يُسقِط عدَّ الإنذارات من الردّ — لقائمة الموظف عن نفسِه */
+    hideWarningsCount?: boolean;
   }) {
     const where: any = {};
     if (filters?.employeeId) where.employeeId = filters.employeeId;
     if (filters?.status) where.status = filters.status;
+    // الفلترةُ على نوع التنبيه لا على التبرير: النوعُ صفةُ الواقعة لا صفةُ شرحها
+    if (filters?.alertType?.length) where.alert = { alertType: { in: filters.alertType } };
     if (filters?.dateFrom || filters?.dateTo) {
       where.createdAt = {};
       if (filters.dateFrom) where.createdAt.gte = new Date(filters.dateFrom);
@@ -384,7 +396,7 @@ export class AttendanceJustificationsService {
       this.prisma.attendanceJustification.count({ where }),
     ]);
 
-    const items = await this.enrichJustifications(records as any[]);
+    const items = await this.enrichJustifications(records as any[], !!filters?.hideWarningsCount);
 
     return { items, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
   }
@@ -477,12 +489,17 @@ export class AttendanceJustificationsService {
     }
   }
 
-  async findMine(employeeId: string, filters?: { status?: string; page?: number | string; limit?: number | string }) {
-    return this.findAll({ employeeId, ...filters });
+  async findMine(employeeId: string, filters?: {
+    status?: string; alertType?: string[]; page?: number | string; limit?: number | string;
+  }) {
+    // `hideWarningsCount` هنا لا في الكنترولر: الموظفُ يَصل من هذا الباب وحدَه،
+    // وربطُ الحجب بالبابِ نفسِه يَمنع أن يُفتَح له بابٌ ثانٍ يَنسى الحجب
+    return this.findAll({ employeeId, ...filters, hideWarningsCount: true });
   }
 
   async getMyTeamJustifications(managerEmployeeId: string, filters?: {
     status?: string;
+    alertType?: string[];
     dateFrom?: string;
     dateTo?: string;
     page?: number | string;
@@ -499,6 +516,7 @@ export class AttendanceJustificationsService {
 
     const where: any = { employeeId: { in: subordinateIds } };
     if (filters?.status) where.status = filters.status;
+    if (filters?.alertType?.length) where.alert = { alertType: { in: filters.alertType } };
     if (filters?.dateFrom || filters?.dateTo) {
       where.createdAt = {};
       if (filters.dateFrom) where.createdAt.gte = new Date(filters.dateFrom);
@@ -523,6 +541,136 @@ export class AttendanceJustificationsService {
     const items = await this.enrichJustifications(records as any[]);
 
     return { items, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
+  }
+
+  // ── القرار الجماعي ────────────────────────────────────────────────────────
+
+  /**
+   * بتُّ عدةِ تبريراتٍ بقرارٍ واحد، وكلُّ واحدٍ منها على حدة.
+   *
+   * ويُنفَّذ **بالتتابع لا بالتوازي**: القرارُ الواحد يَكتب على أرصدةٍ وعدّادات،
+   * فدفعةٌ متوازيةٌ تَتسابق عليها.
+   *
+   * ولا تُلغي دفعةً كاملةً عثرةُ واحد: يُرَدُّ لكلِّ معرِّفٍ نتيجتُه، فتَرى
+   * الموارد البشرية ما نفَذ وما لم يَنفُذ ولماذا — بدل أن يُرَدّ خطأٌ واحدٌ
+   * لا يُعرَف أيَّ الخمسين يَخصّ.
+   */
+  private async bulkReview(
+    ids: string[],
+    runOne: (id: string) => Promise<unknown>,
+  ) {
+    const unique = [...new Set(ids)];
+    const results: Array<{ id: string; ok: boolean; code?: string; message?: string }> = [];
+
+    for (const id of unique) {
+      try {
+        await runOne(id);
+        results.push({ id, ok: true });
+      } catch (err: any) {
+        // رسالةُ NestJS تَسكن `response` حين تُرمى كائناً، و`message` حين تُرمى نصّاً
+        const body = err?.response ?? err;
+        results.push({
+          id, ok: false,
+          code: body?.code ?? 'UNKNOWN_ERROR',
+          message: body?.message ?? err?.message ?? 'تعذّر البتّ في هذا التبرير',
+        });
+      }
+    }
+
+    const succeeded = results.filter((r) => r.ok).length;
+    return { results, total: results.length, succeeded, failed: results.length - succeeded };
+  }
+
+  bulkHrReview(hrId: string, dto: BulkHrReviewDto) {
+    // لا `issueWarning` ولا خصمٌ من رصيدِ إجازةٍ في الدفعة — قراران فرديّان
+    // يُنظَر فيهما إلى تاريخ الشخص ورصيده، والخصمُ هنا من الراتب وحدَه
+    return this.bulkReview(dto.ids, (id) =>
+      this.hrReview(id, hrId, {
+        decision: dto.decision, notes: dto.notes, notesAr: dto.notesAr,
+      } as HrReviewDto),
+    );
+  }
+
+  bulkManagerReview(managerId: string, dto: BulkManagerReviewDto) {
+    return this.bulkReview(dto.ids, (id) =>
+      this.managerReview(id, managerId, {
+        decision: dto.decision, notes: dto.notes, notesAr: dto.notesAr,
+      } as ManagerReviewDto),
+    );
+  }
+
+  // ── التجميع بالموظف ───────────────────────────────────────────────────────
+
+  /**
+   * ملخَّصُ التبريرات المعلَّقة مجمَّعةً بالموظف — لمن أمامه مئةُ سطرٍ ويُريد أن
+   * يَعرف على مَن تتكدَّس قبل أن يَفتحها واحداً واحداً.
+   *
+   * والدقائقُ المعروضةُ هي **المعلَّقةُ للحسم** لا إجماليُّ التأخير: ما ستره
+   * الرصيدُ ليس محلَّ قرار، وعرضُه هنا يُضخِّم الرقمَ ويُوهِم بأثرٍ لا وجودَ له.
+   */
+  async pendingSummary(filters: {
+    status?: string;
+    alertType?: string[];
+    employeeIds?: string[];
+  }) {
+    const params: any[] = [];
+    const conds: string[] = [];
+
+    params.push(filters.status || 'PENDING_HR');
+    conds.push(`aj.status = $${params.length}`);
+
+    if (filters.alertType?.length) {
+      params.push(filters.alertType);
+      conds.push(`aa."alertType" = ANY($${params.length}::text[])`);
+    }
+    if (filters.employeeIds) {
+      if (filters.employeeIds.length === 0) return [];
+      params.push(filters.employeeIds);
+      conds.push(`aj."employeeId" = ANY($${params.length}::text[])`);
+    }
+
+    const rows = (await this.prisma.$queryRawUnsafe(
+      `SELECT aj."employeeId",
+              COUNT(*)::int AS cnt,
+              COALESCE(SUM(CASE WHEN aa."alertType" = 'LATE'
+                   THEN COALESCE(ar."tardinessPendingDeductionMinutes", 0) ELSE 0 END), 0)::int AS late_pending,
+              COALESCE(SUM(CASE WHEN aa."alertType" = 'EARLY_LEAVE'
+                   THEN COALESCE(ar."earlyLeavePendingDeductionMinutes", 0) ELSE 0 END), 0)::int AS early_pending
+       FROM attendance.attendance_justifications aj
+       JOIN attendance.attendance_alerts aa ON aa.id = aj."alertId"
+       LEFT JOIN attendance.attendance_records ar ON ar.id = aj."attendanceRecordId"
+       WHERE ${conds.join(' AND ')}
+       GROUP BY aj."employeeId"
+       ORDER BY cnt DESC`,
+      ...params,
+    ).catch(() => [])) as Array<{
+      employeeId: string; cnt: number; late_pending: number; early_pending: number;
+    }>;
+
+    if (rows.length === 0) return [];
+
+    const employeeIds = rows.map((r) => r.employeeId);
+    const [employeeMap, warningCounts] = await Promise.all([
+      this.getEmployeeNames(employeeIds),
+      this.getActiveWarningCounts(employeeIds),
+    ]);
+
+    return rows.map((r) => ({
+      employee: { id: r.employeeId, ...(employeeMap.get(r.employeeId) ?? {}) },
+      count: Number(r.cnt),
+      latePendingMinutes: Number(r.late_pending),
+      earlyLeavePendingMinutes: Number(r.early_pending),
+      warningsCount: warningCounts.get(r.employeeId) ?? 0,
+    }));
+  }
+
+  /** معرِّفاتُ مرؤوسي مديرٍ — لقصرِ الملخَّص على فريقه. */
+  async subordinateIdsOf(managerEmployeeId: string): Promise<string[]> {
+    const rows = (await this.prisma.$queryRawUnsafe(
+      `SELECT id FROM users.employees WHERE "managerId" = $1 AND "deletedAt" IS NULL`,
+      managerEmployeeId,
+    ).catch(() => [])) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
   }
 
   async managerReview(id: string, managerId: string, dto: ManagerReviewDto) {
@@ -629,20 +777,24 @@ export class AttendanceJustificationsService {
       });
       // الخصمُ من الرصيد السنوي بديلٌ عن خصم الوقت لا إضافةٌ إليه — وإلا خُصِم
       // الموظفُ مرّتين عن اليوم نفسِه. وحين يُغفَل الحقلُ يبقى السلوكُ القائم.
-      if (dto.deductFrom === 'ANNUAL_LEAVE') {
-        await this.deductFromAnnualLeave(justification.employeeId, dto.leaveDays ?? 1, id, hrId);
+      if (dto.deductFrom === 'ANNUAL_LEAVE' || dto.deductFrom === 'SICK_LEAVE') {
+        await this.deductFromLeaveBalance(
+          justification.employeeId, dto.leaveDays ?? 1, id, hrId,
+          dto.deductFrom === 'SICK_LEAVE' ? 'SICK' : 'ANNUAL',
+        );
       } else {
         await this.applyDeduction(id, justification.alertId);
       }
-      const fromLeave = dto.deductFrom === 'ANNUAL_LEAVE';
+      const fromLeave = dto.deductFrom === 'ANNUAL_LEAVE' || dto.deductFrom === 'SICK_LEAVE';
+      const leaveLabel = dto.deductFrom === 'SICK_LEAVE' ? 'المرضية' : 'السنوية';
       await this.notifyEmployee(
         justification.employeeId,
         'تمت الموافقة على تبريرك مع تطبيق خصم', 'Justification Approved With Deduction',
         fromLeave
-          ? `تمت الموافقة على تبرير الحضور الخاص بك من قِبل الموارد البشرية، مع خصم ${dto.leaveDays ?? 1} من رصيد إجازتك السنوية`
+          ? `تمت الموافقة على تبرير الحضور الخاص بك من قِبل الموارد البشرية، مع خصم ${dto.leaveDays ?? 1} من رصيد إجازتك ${leaveLabel}`
           : 'تمت الموافقة على تبرير الحضور الخاص بك من قِبل الموارد البشرية، مع تطبيق خصم على الوقت',
         fromLeave
-          ? `Your attendance justification has been approved by HR, with ${dto.leaveDays ?? 1} day(s) deducted from your annual leave`
+          ? `Your attendance justification has been approved by HR, with ${dto.leaveDays ?? 1} day(s) deducted from your ${dto.deductFrom === 'SICK_LEAVE' ? 'sick' : 'annual'} leave`
           : 'Your attendance justification has been approved by HR, with a time deduction applied',
         id,
       );
@@ -683,8 +835,8 @@ export class AttendanceJustificationsService {
    * رصيدُ الإجازة السنوية — تقرؤه الموارد البشرية قبل أن تختار الخصمَ منه.
    * قراءةٌ محضة، وتُرجِع `null` إن لم يكن للموظف رصيدٌ لهذه السنة.
    */
-  async getAnnualLeaveBalance(employeeId: string) {
-    const year = new Date().getFullYear();
+  /** رصيدُ نوعٍ واحدٍ لهذه السنة. */
+  private async leaveBalanceOf(employeeId: string, typeCode: 'ANNUAL' | 'SICK', year: number) {
     const rows = await this.prisma.$queryRawUnsafe<Array<{
       totalDays: number; usedDays: number; pendingDays: number;
       carriedOverDays: number; adjustmentDays: number;
@@ -692,21 +844,36 @@ export class AttendanceJustificationsService {
       `SELECT b."totalDays", b."usedDays", b."pendingDays", b."carriedOverDays", b."adjustmentDays"
        FROM leaves.leave_balances b
        JOIN leaves.leave_types t ON t.id = b."leaveTypeId"
-       WHERE b."employeeId" = $1 AND b.year = $2 AND t.code = 'ANNUAL'
+       WHERE b."employeeId" = $1 AND b.year = $2 AND t.code = $3
        LIMIT 1`,
-      employeeId, year,
+      employeeId, year, typeCode,
     ).catch(() => []);
 
-    if (!rows[0]) return { year, hasBalance: false, available: 0 };
+    if (!rows[0]) return { hasBalance: false, available: 0, pendingDays: 0 };
     const b = rows[0];
     const available = Number(b.totalDays) + Number(b.carriedOverDays ?? 0)
       + Number(b.adjustmentDays ?? 0) - Number(b.usedDays) - Number(b.pendingDays);
     return {
-      year, hasBalance: true,
+      hasBalance: true,
       totalDays: Number(b.totalDays), usedDays: Number(b.usedDays),
       pendingDays: Number(b.pendingDays), carriedOverDays: Number(b.carriedOverDays ?? 0),
       available: Math.round(available * 100) / 100,
     };
+  }
+
+  /**
+   * رصيدا الإجازة السنويةِ والمرضيةِ معاً، لاختيارِ ما يُخصَم منه.
+   *
+   * وحقولُ السنويةِ تبقى في أعلى الردِّ كما كانت، ويُضاف `annual` و`sick`
+   * بجانبها — فواجهةٌ لم تُحدَّث بعد تبقى عاملةً على ما كانت تقرأ.
+   */
+  async getAnnualLeaveBalance(employeeId: string) {
+    const year = new Date().getFullYear();
+    const [annual, sick] = await Promise.all([
+      this.leaveBalanceOf(employeeId, 'ANNUAL', year),
+      this.leaveBalanceOf(employeeId, 'SICK', year),
+    ]);
+    return { year, ...annual, annual, sick };
   }
 
   /**
@@ -717,9 +884,11 @@ export class AttendanceJustificationsService {
    * عند التحديث — فطلبان متزامنان لا يُخرِجان الرصيدَ إلى السالب. والأثرُ يُكتَب
    * في سجلِّ التدقيق قبل الخصم، فلا يُنقَص رصيدٌ لا أثرَ لنقصه.
    */
-  private async deductFromAnnualLeave(
+  private async deductFromLeaveBalance(
     employeeId: string, days: number, justificationId: string, hrId: string,
+    typeCode: 'ANNUAL' | 'SICK' = 'ANNUAL',
   ) {
+    const typeLabel = typeCode === 'SICK' ? 'المرضية' : 'السنوية';
     const year = new Date().getFullYear();
 
     await this.prisma.$transaction(async (tx) => {
@@ -731,16 +900,16 @@ export class AttendanceJustificationsService {
                 b."carriedOverDays", b."adjustmentDays"
          FROM leaves.leave_balances b
          JOIN leaves.leave_types t ON t.id = b."leaveTypeId"
-         WHERE b."employeeId" = $1 AND b.year = $2 AND t.code = 'ANNUAL'
+         WHERE b."employeeId" = $1 AND b.year = $2 AND t.code = $3
          LIMIT 1`,
-        employeeId, year,
+        employeeId, year, typeCode,
       );
 
       const b = rows[0];
       if (!b) {
         throw new BadRequestException({
           code: 'NO_LEAVE_BALANCE',
-          message: 'لا يوجد رصيد إجازات سنوية لهذا الموظف',
+          message: `لا يوجد رصيد إجازات ${typeLabel} لهذا الموظف`,
         });
       }
 
@@ -749,7 +918,7 @@ export class AttendanceJustificationsService {
       if (available < days) {
         throw new BadRequestException({
           code: 'INSUFFICIENT_LEAVE_BALANCE',
-          message: `لا يوجد رصيد كافٍ — المتاح ${Math.round(available * 100) / 100} يوم والمطلوب ${days}`,
+          message: `لا يوجد رصيد ${typeLabel} كافٍ — المتاح ${Math.round(available * 100) / 100} يوم والمطلوب ${days}`,
           details: [{ available: Math.round(available * 100) / 100, requested: days }],
         });
       }
@@ -758,15 +927,17 @@ export class AttendanceJustificationsService {
       await tx.$executeRawUnsafe(
         `INSERT INTO public.audit_logs
            ("userId", username, action, resource, "resourceId", method, path, metadata, "createdAt")
-         VALUES ($1, NULL, 'ANNUAL_LEAVE_DEDUCTED', 'attendance_justification', $2,
+         VALUES ($1, NULL, $5, 'attendance_justification', $2,
                  'PATCH', $3, $4::jsonb, NOW())`,
         hrId, justificationId,
         `/api/v1/attendance-justifications/${justificationId}/hr-review`,
         JSON.stringify({
-          employeeId, year, deductedDays: days,
+          employeeId, year, leaveType: typeCode, deductedDays: days,
           usedDaysBefore: Number(b.usedDays),
           availableBefore: Math.round(available * 100) / 100,
         }),
+        // فعلٌ مستقلٌّ لكلِّ رصيد، فيُفرَّق بينهما في السجل بلا قراءةِ البيانات
+        typeCode === 'SICK' ? 'SICK_LEAVE_DEDUCTED' : 'ANNUAL_LEAVE_DEDUCTED',
       );
 
       // الشرطُ على `usedDays` المقروءة: لو غيَّرها طلبٌ آخرُ بين القراءة والكتابة

@@ -1,5 +1,12 @@
-import { IsOptional, IsInt, Min, Max, IsUUID, IsString, IsDateString } from 'class-validator';
-import { Type } from 'class-transformer';
+import { IsOptional, IsInt, Min, Max, IsUUID, IsString, IsDateString, IsArray, IsIn } from 'class-validator';
+import { Type, Transform } from 'class-transformer';
+
+/** أنواعُ التنبيهات التي يُقبَل عليها تبرير. */
+export const JUSTIFIABLE_ALERT_TYPES = [
+  'LATE', 'EARLY_LEAVE', 'ABSENT',
+  'MISSING_CLOCK_IN', 'MISSING_CLOCK_OUT',
+  'BREAK_GAP', 'ANOMALY_NO_STAMP',
+] as const;
 
 export class ListAttendanceJustificationsQueryDto {
   @IsOptional()
@@ -30,4 +37,21 @@ export class ListAttendanceJustificationsQueryDto {
   @IsOptional()
   @IsDateString()
   dateTo?: string;
+
+  /**
+   * نوعُ التنبيه الذي بُرِّر — قيمةٌ أو عدةُ قيمٍ مفصولةٍ بفاصلة:
+   * `?alertType=LATE` · `?alertType=LATE,EARLY_LEAVE`
+   *
+   * وقيمةٌ غيرُ معروفةٍ تُرَدّ ولا تُهمَل: فلترةٌ مُهمَلةٌ بصمتٍ تُرجِع كلَّ شيءٍ
+   * فيَحسَبها القارئُ نتيجةَ فلترته — وهو أسوأُ من خطأٍ ظاهر.
+   */
+  @IsOptional()
+  @Transform(({ value }) =>
+    typeof value === 'string'
+      ? value.split(',').map((v) => v.trim()).filter(Boolean)
+      : value,
+  )
+  @IsArray()
+  @IsIn(JUSTIFIABLE_ALERT_TYPES as unknown as string[], { each: true })
+  alertType?: string[];
 }
