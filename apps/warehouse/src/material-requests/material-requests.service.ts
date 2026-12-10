@@ -6,6 +6,20 @@ import {
   CreateFromPartCodeDto, ReviseMaterialRequestDto,
 } from './dto/material-request.dto';
 
+// رابطُ صفحة الطلب في الواجهة — يُنقَر من الإشعار فيَصل صاحبُه إلى طلبه.
+const materialRequestLink = (id: string) => `/warehouse/material-requests/${id}`;
+
+// تسمياتُ الحالات بالعربية، لنصِّ الإشعار: «صار: معتمد جزئياً» أوضحُ من رمزٍ إنكليزي.
+const MATERIAL_REQUEST_STATUS_AR: Record<string, string> = {
+  SUBMITTED: 'مُقدَّم',
+  APPROVED: 'معتمَد',
+  PARTIALLY_APPROVED: 'معتمَد جزئياً',
+  REJECTED: 'مرفوض',
+  PARTIALLY_ISSUED: 'مُسلَّم جزئياً',
+  ISSUED: 'مُسلَّم',
+  CANCELLED: 'ملغى',
+};
+
 @Injectable()
 export class MaterialRequestsService {
   private readonly logger = new Logger(MaterialRequestsService.name);
@@ -23,6 +37,111 @@ export class MaterialRequestsService {
     });
     const n = last ? parseInt(last.documentNo.replace('VTX-MRQ-', ''), 10) : 0;
     return `VTX-MRQ-${String(n + 1).padStart(6, '0')}`;
+  }
+
+  /**
+   * قوائمُ نموذج الطلب — المستودعاتُ وأصنافُها، بأسمائها وحدَها.
+   *
+   * ومن يَطلب مادةً يحتاج أن يَرى ما يَطلبه، وكان ذلك يُلزِمه صلاحياتِ قراءةِ
+   * المستودعات والأصناف والأرصدة — وهي تَفتح له تبويباتِ المستودع كلَّها. فصار
+   * له بابٌ واحدٌ يُعطيه الأسماءَ ولا يُعطيه غيرَها.
+   *
+   * 🔴 **ولا كميةَ هنا ولا سعرَ ولا تكلفة.** وذلك عمدٌ لا سهو: هذا البابُ مفتوحٌ
+   * لمن يَملك إنشاءَ طلبٍ فحسب، فما يَخرج منه يَخرج لكلِّ هؤلاء.
+   *
+   * والأصنافُ لا تُرَدُّ إلا مع مستودعٍ بعينه: قائمةُ الأصناف كلِّها بلا مستودعٍ
+   * لا تُفيد طالباً، وتُثقِل النداءَ بلا حاجة.
+   */
+  // ── الإشعارات ─────────────────────────────────────────────────────────────
+
+  /**
+   * الرابطُ يَحمل رقمَ الطلب المقروءَ لا معرِّفَه وحدَه: من يَنقُر يَصل إلى طلبه،
+   * ومن يَقرأ الإشعارَ على هاتفه يَعرف عن أيِّ طلبٍ الكلامُ قبل أن يَفتح شيئاً.
+   */
+  private async notify(userId: string, titleAr: string, messageAr: string, data: object) {
+    await this.prisma.$executeRawUnsafe(
+      `INSERT INTO users.notifications (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", data, "createdAt")
+       VALUES (gen_random_uuid()::text, $1, 'GENERAL'::"users"."NotificationType", $2, $2, $3, $3, $4::jsonb, NOW())`,
+      userId, titleAr, messageAr, JSON.stringify(data),
+    ).catch((e) => {
+      this.logger.error(`إشعار طلب المواد فشل للمستخدم ${userId}: ${e?.message ?? e}`);
+    });
+  }
+
+  /** أصحابُ صلاحيةِ الاعتماد — هم من يُنتظَر منهم النظرُ في الطلب. */
+  private async approverUserIds(): Promise<string[]> {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ userId: string }>>(
+      `SELECT DISTINCT u.id AS "userId"
+       FROM users.users u
+       JOIN users.user_roles ur       ON ur."userId" = u.id
+       JOIN users.role_permissions rp ON rp."roleId" = ur."roleId"
+       JOIN users.roles r             ON r.id = ur."roleId" AND r."deletedAt" IS NULL
+       JOIN users.permissions p       ON p.id = rp."permissionId"
+       WHERE p.name = 'warehouse.material_requests.approve' AND u."deletedAt" IS NULL`,
+    ).catch((e) => {
+      this.logger.error(`جلب أصحاب صلاحية اعتماد طلبات المواد فشل: ${e?.message ?? e}`);
+      return [] as Array<{ userId: string }>;
+    });
+    return rows.map((r) => r.userId).filter(Boolean);
+  }
+
+  /**
+   * «وصلك طلبُ مواد» — لأصحاب صلاحية الاعتماد.
+   *
+   * ويُستثنى مُقدِّمُ الطلب إن كان منهم: لا يُشعَر أحدٌ بطلبٍ قدَّمه هو.
+   */
+  private async notifySubmitted(request: { id: string; documentNo: string }, requesterUserId: string) {
+    const approvers = await this.approverUserIds();
+    for (const userId of approvers) {
+      if (userId === requesterUserId) continue;
+      await this.notify(
+        userId,
+        'طلب مواد بانتظار نظرك',
+        `طلب مواد جديد (${request.documentNo}) بانتظار الاعتماد`,
+        { type: 'MATERIAL_REQUEST_SUBMITTED', materialRequestId: request.id, documentNo: request.documentNo, link: materialRequestLink(request.id) },
+      );
+    }
+  }
+
+  /** «تغيّرت حالةُ طلبك» — لصاحب الطلب وحدَه، ولا يُشعَر إن كان هو من غيَّرها. */
+  private async notifyStatusChanged(
+    request: { id: string; documentNo: string; requestedByUserId: string },
+    status: string,
+    actorUserId: string,
+    extra?: string,
+  ) {
+    if (!request.requestedByUserId || request.requestedByUserId === actorUserId) return;
+    const label = MATERIAL_REQUEST_STATUS_AR[status] ?? status;
+    await this.notify(
+      request.requestedByUserId,
+      'تغيّرت حالة طلب المواد',
+      `طلبك (${request.documentNo}) صار: ${label}${extra ? ` — ${extra}` : ''}`,
+      { type: 'MATERIAL_REQUEST_STATUS_CHANGED', materialRequestId: request.id, documentNo: request.documentNo, status, link: materialRequestLink(request.id) },
+    );
+  }
+
+  async options(warehouseId?: string) {
+    const warehouses = await this.prisma.warehouse.findMany({
+      where: { isActive: true },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    });
+
+    if (!warehouseId) return { warehouses, items: [] };
+
+    // الصنفُ يُعرَض وإن كان رصيدُه صفراً: الطلبُ قد يَنتظر توريداً، ومنعُه لأن
+    // الرفَّ فارغٌ اليومَ يَمنع التخطيطَ لا السرقة.
+    const items = await this.prisma.item.findMany({
+      where: {
+        isActive: true,
+        deletedAt: null,
+        balances: { some: { warehouseId } },
+      },
+      select: { id: true, name: true, nameAr: true, sku: true, partCode: true },
+      orderBy: [{ nameAr: 'asc' }, { name: 'asc' }],
+    });
+
+    return { warehouses, items };
   }
 
   async findOne(id: string) {
@@ -98,6 +217,9 @@ export class MaterialRequestsService {
           },
           include: { items: { include: { item: true } } },
         });
+        // الإشعارُ بعد الحفظ ولا يُبطِله فشلُه: طلبٌ محفوظٌ بلا إشعارٍ أهونُ من
+        // طلبٍ يُرَدُّ لأن الإشعارَ تعذَّر
+        await this.notifySubmitted(request, userId);
         return request;
       } catch (err: any) {
         if (err?.code === 'P2002' && err?.meta?.target?.includes('documentNo')) continue;
@@ -244,7 +366,10 @@ export class MaterialRequestsService {
 
     const overrideMap = new Map((dto.items ?? []).map((i) => [i.itemId, i.approvedQty]));
 
-    return this.prisma.$transaction(async (tx) => {
+    let finalStatus: string = request.status;
+    let anyApprovedOutside = false;
+
+    const result = await this.prisma.$transaction(async (tx) => {
       let allFull = true;
       let anyApproved = false;
 
@@ -297,20 +422,31 @@ export class MaterialRequestsService {
 
       const status = !anyApproved ? 'PARTIALLY_APPROVED' : allFull ? 'APPROVED' : 'PARTIALLY_APPROVED';
       await tx.materialRequest.update({ where: { id }, data: { status } });
+      finalStatus = status;
+      anyApprovedOutside = anyApproved;
       return tx.materialRequest.findUnique({ where: { id }, include: { items: { include: { item: true } } } });
     });
+
+    // بعد المعاملة لا داخلَها: إشعارٌ يُرسَل ثم تَفشل المعاملةُ يُخبِر بما لم يقع
+    await this.notifyStatusChanged(
+      request, finalStatus, performedByUserId,
+      anyApprovedOutside ? undefined : 'لم يتوفّر شيء من المطلوب',
+    );
+    return result;
   }
 
   // رفض — فقط قبل أي اعتماد/حجز (بدون حاجة لتحرير حجز لأنو ما صار حجز بعد)
-  async reject(id: string, dto: RejectMaterialRequestDto) {
+  async reject(id: string, dto: RejectMaterialRequestDto, performedByUserId: string) {
     const request = await this.findOne(id);
     if (request.status !== 'SUBMITTED') {
       throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'لا يمكن رفض طلب تم اعتماده جزئياً أو كلياً' });
     }
-    return this.prisma.materialRequest.update({
+    const updated = await this.prisma.materialRequest.update({
       where: { id },
       data: { status: 'REJECTED', rejectionReason: dto.reason },
     });
+    await this.notifyStatusChanged(request, 'REJECTED', performedByUserId, dto.reason?.trim() || undefined);
+    return updated;
   }
 
   // 3) الصرف الفعلي — ينقل الكمية من "محجوز" إلى "مصروف" فعلياً (يخصم On Hand)
@@ -323,7 +459,9 @@ export class MaterialRequestsService {
 
     const overrideMap = new Map((dto.items ?? []).map((i) => [i.itemId, i.issuedQty]));
 
-    return this.prisma.$transaction(async (tx) => {
+    let finalStatus: string = request.status;
+
+    const result = await this.prisma.$transaction(async (tx) => {
       let allIssued = true;
       let anyIssued = false;
 
@@ -372,8 +510,15 @@ export class MaterialRequestsService {
 
       const status = allIssued && anyIssued ? 'ISSUED' : anyIssued ? 'PARTIALLY_ISSUED' : request.status;
       await tx.materialRequest.update({ where: { id }, data: { status } });
+      finalStatus = status;
       return tx.materialRequest.findUnique({ where: { id }, include: { items: { include: { item: true } } } });
     });
+
+    // لا يُشعَر إن لم تتبدَّل الحالةُ فعلاً — تسليمٌ لم يُسلِّم شيئاً ليس خبراً
+    if (finalStatus !== request.status) {
+      await this.notifyStatusChanged(request, finalStatus, performedByUserId);
+    }
+    return result;
   }
 
   // ── نداءات خدمة-لخدمة (InternalAuthGuard) — لربط خدمات خارجية مثل الأطراف الصناعية ──

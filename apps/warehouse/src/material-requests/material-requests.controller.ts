@@ -40,6 +40,22 @@ export class MaterialRequestsController {
     return this.service.listMine(user.userId);
   }
 
+  // قوائمُ نموذج الطلب — أسماءُ المستودعات والأصناف وحدَها.
+  //
+  // 🔴 قبل `@Get(':id')` وإلا قُرئ «options» معرِّفَ طلبٍ ولم يُنادَ أبداً.
+  //
+  // والصلاحيةُ صلاحيةُ الطلب لا صلاحيةُ المستودع: من يُنشئ طلباً يحتاج أن يَرى
+  // ما يَطلبه، ولا يُفتَح له المستودعُ كلُّه لأجل ذلك. ومعها صلاحيةُ الاعتماد،
+  // فأمينُ المستودع يحتاج القوائمَ نفسَها حين يُصحِّح الطلب.
+  @Get('options')
+  @Permission(
+    PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_CREATE,
+    PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_APPROVE,
+  )
+  options(@Query('warehouseId') warehouseId?: string) {
+    return this.service.options(warehouseId);
+  }
+
   @Get()
   @Permission(PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_READ)
   list(
@@ -83,8 +99,8 @@ export class MaterialRequestsController {
 
   @Post(':id/reject')
   @Permission(PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_APPROVE)
-  reject(@Param('id') id: string, @Body() dto: RejectMaterialRequestDto) {
-    return this.service.reject(id, dto);
+  reject(@Param('id') id: string, @Body() dto: RejectMaterialRequestDto, @User() user: any) {
+    return this.service.reject(id, dto, user.userId);
   }
 
   @Post(':id/issue')
