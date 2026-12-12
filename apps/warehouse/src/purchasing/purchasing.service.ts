@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import { unlink } from 'fs/promises';
 import { PrismaService } from '../prisma/prisma.service';
 import { buildDateRangeFilter } from '../common/date-range';
 import { CurrenciesService } from '../currencies/currencies.service';
@@ -15,12 +16,17 @@ import {
 // مسار صفحة فاتورة الشراء في الواجهة — مكان واحد يحكم كل إشعارات الفواتير،
 // حتى لو تغيّر المسار لاحقاً يتعدّل هنا فقط.
 const purchaseInvoiceLink = (invoiceId: string) => `/warehouse/purchasing/${invoiceId}`;
+// المسارُ الذي يفتحُه الفرونت فعلاً. و`link` القديم يبقى للتوافق،
+// فإشعاراتٌ مخزّنةٌ من قبل لسّا تحملُه وحدَه.
+const purchaseInvoiceDetailLink = (invoiceId: string) => `/warehouse/purchase-invoices/${invoiceId}`;
 
 const PRICE_FIELDS = ['unitPrice', 'baseUnitPrice', 'lineTotal'];
 const INVOICE_PRICE_FIELDS = ['subtotal', 'total', 'discountType', 'discountValue', 'exchangeRate', 'subtotalBase', 'totalBase', 'usdExchangeRate', 'subtotalUSD', 'totalUSD'];
 
 @Injectable()
 export class PurchasingService {
+  private readonly logger = new Logger(PurchasingService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly currencies: CurrenciesService,
@@ -329,7 +335,7 @@ export class PurchasingService {
           userId,
           'فاتورة شراء بانتظار التسعير',
           `فاتورة شراء جديدة (${invoice.documentNo}) بانتظار تحديد الأسعار والاعتماد المالي`,
-          JSON.stringify({ type: 'PURCHASE_INVOICE_PENDING_PRICING', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id) }),
+          JSON.stringify({ type: 'PURCHASE_INVOICE_PENDING_PRICING', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id), detailLink: purchaseInvoiceDetailLink(invoice.id) }),
         ).catch(() => {});
       }
     } catch {
@@ -354,7 +360,7 @@ export class PurchasingService {
         userId,
         'فاتورة شراء جاهزة للترحيل',
         `تم اعتماد فاتورة الشراء (${invoice.documentNo}) مالياً — جاهزة للترحيل للمخزون`,
-        JSON.stringify({ type: 'PURCHASE_INVOICE_APPROVED', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id) }),
+        JSON.stringify({ type: 'PURCHASE_INVOICE_APPROVED', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id), detailLink: purchaseInvoiceDetailLink(invoice.id) }),
       ).catch(() => {});
     } catch {
       // الإشعار لا يكسر الاعتماد
@@ -495,7 +501,7 @@ export class PurchasingService {
           userId,
           'طلب إلغاء فاتورة شراء',
           `مدير المستودع طلب إلغاء فاتورة الشراء (${invoice.documentNo}) — بانتظار قرارك`,
-          JSON.stringify({ type: 'PURCHASE_INVOICE_CANCEL_REQUESTED', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id) }),
+          JSON.stringify({ type: 'PURCHASE_INVOICE_CANCEL_REQUESTED', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id), detailLink: purchaseInvoiceDetailLink(invoice.id) }),
         ).catch(() => {});
       }
     } catch {
@@ -515,7 +521,7 @@ export class PurchasingService {
         reason
           ? `رفض المدير المالي طلب إلغاء فاتورة الشراء (${invoice.documentNo}) — السبب: ${reason}`
           : `رفض المدير المالي طلب إلغاء فاتورة الشراء (${invoice.documentNo})`,
-        JSON.stringify({ type: 'PURCHASE_INVOICE_CANCEL_REJECTED', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id) }),
+        JSON.stringify({ type: 'PURCHASE_INVOICE_CANCEL_REJECTED', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id), detailLink: purchaseInvoiceDetailLink(invoice.id) }),
       ).catch(() => {});
     } catch {
       // الإشعار لا يكسر القرار
@@ -538,7 +544,7 @@ export class PurchasingService {
           userId,
           'تم إلغاء فاتورة شراء',
           `تم إلغاء فاتورة الشراء (${invoice.documentNo}) نهائياً`,
-          JSON.stringify({ type: 'PURCHASE_INVOICE_CANCELLED', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id) }),
+          JSON.stringify({ type: 'PURCHASE_INVOICE_CANCELLED', purchaseInvoiceId: invoice.id, link: purchaseInvoiceLink(invoice.id), detailLink: purchaseInvoiceDetailLink(invoice.id) }),
         ).catch(() => {});
       }
     } catch {
@@ -610,4 +616,98 @@ export class PurchasingService {
       });
     });
   }
+
+  // ــ مرفقات فواتير الشراء ــــــــــــــــــــــــ
+
+  /**
+   * الصفُّ المُرجَع للفرونت — بلا `filePath`.
+   *
+   * المسارُ على القرص تفصيلٌ داخليٌّ، وإظهارُه يدلُّ على بنية
+   * الخادم بلا فائدةٍ. والتنزيلُ يصير بـ`id` لا بمسار.
+   */
+  private toPublicAttachment(a: {
+    id: string; purchaseInvoiceId: string; fileName: string;
+    fileSize: number; mimeType: string; uploadedByUserId: string; uploadedAt: Date;
+  }) {
+    return {
+      id: a.id,
+      purchaseInvoiceId: a.purchaseInvoiceId,
+      fileName: a.fileName,
+      fileSize: a.fileSize,
+      mimeType: a.mimeType,
+      uploadedByUserId: a.uploadedByUserId,
+      uploadedAt: a.uploadedAt,
+      downloadUrl: `/warehouse/purchase-invoices/${a.purchaseInvoiceId}/attachments/${a.id}/download`,
+    };
+  }
+
+  async addAttachment(invoiceId: string, file: Express.Multer.File, userId: string) {
+    if (!file) {
+      throw new BadRequestException({ code: 'NO_FILE_UPLOADED', message: 'ما وصل ولا ملف' });
+    }
+    // وجودُ الفاتورة يُفحَص بعد الرفع لأن multer يَكتب قبل أن تصل الدالة،
+    // فمعرّفٌ خاطئٌ يترُك ملفاً يتيماً على القرص — فنُزيلُه هنا وحده.
+    const invoice = await this.prisma.purchaseInvoice.findUnique({
+      where: { id: invoiceId }, select: { id: true },
+    });
+    if (!invoice) {
+      await unlink((file as any).path).catch((e) =>
+        this.logger.error(`تعذّر حذفُ ملفٍ يتيمٍ بعد رفعه لفاتورةٍ غير موجودة: ${e?.message}`),
+      );
+      throw new NotFoundException({ code: 'PURCHASE_INVOICE_NOT_FOUND', message: 'فاتورة الشراء غير موجودة' });
+    }
+
+    const created = await this.prisma.purchaseInvoiceAttachment.create({
+      data: {
+        purchaseInvoiceId: invoiceId,
+        filePath: (file as any).path,
+        fileName: file.originalname,
+        fileSize: file.size,
+        mimeType: file.mimetype,
+        uploadedByUserId: userId,
+      },
+    });
+    return this.toPublicAttachment(created);
+  }
+
+  async listAttachments(invoiceId: string) {
+    const invoice = await this.prisma.purchaseInvoice.findUnique({
+      where: { id: invoiceId }, select: { id: true },
+    });
+    if (!invoice) {
+      throw new NotFoundException({ code: 'PURCHASE_INVOICE_NOT_FOUND', message: 'فاتورة الشراء غير موجودة' });
+    }
+    const rows = await this.prisma.purchaseInvoiceAttachment.findMany({
+      where: { purchaseInvoiceId: invoiceId },
+      orderBy: { uploadedAt: 'desc' },
+    });
+    return rows.map((a) => this.toPublicAttachment(a));
+  }
+
+  /** يُرجِع الصفَّ كاملاً بـ`filePath` — للمتحكّم وحده ليقرأ الملف. */
+  async getAttachmentForDownload(invoiceId: string, attachmentId: string) {
+    const att = await this.prisma.purchaseInvoiceAttachment.findFirst({
+      where: { id: attachmentId, purchaseInvoiceId: invoiceId },
+    });
+    if (!att) throw new NotFoundException({ code: 'ATTACHMENT_NOT_FOUND', message: 'المرفق غير موجود' });
+    return att;
+  }
+
+  /**
+   * يحذف السطرَ من القاعدة ويترُك الملفَ على القرص عمداً.
+   *
+   * والملفُ يصير غيرَ موصولٍ إليه من الواجهة لأن التنزيل يمرُّ بالسطر،
+   * فحذفُ السطر يكفي لإخفائه. وإبقاءُ البايتات يجعلُ الغلطة قابلةَ
+   * الاسترجاع، وهي وثيقةٌ محاسبيةٌ لا صورةٌ عابرة.
+   */
+  async deleteAttachment(invoiceId: string, attachmentId: string) {
+    const att = await this.prisma.purchaseInvoiceAttachment.findFirst({
+      where: { id: attachmentId, purchaseInvoiceId: invoiceId },
+      select: { id: true },
+    });
+    if (!att) throw new NotFoundException({ code: 'ATTACHMENT_NOT_FOUND', message: 'المرفق غير موجود' });
+    await this.prisma.purchaseInvoiceAttachment.delete({ where: { id: attachmentId } });
+    return { message: 'تم حذف المرفق' };
+  }
+
 }

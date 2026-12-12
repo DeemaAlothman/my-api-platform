@@ -399,11 +399,33 @@ model PurchaseInvoice {
 
   items   PurchaseInvoiceItem[]
   returns Return[]
+  attachments PurchaseInvoiceAttachment[]
 
   @@index([status])
   @@index([supplierId])
   @@index([warehouseId])
   @@map("purchase_invoices")
+  @@schema("warehouse")
+}
+
+// مرفقاتُ فاتورة الشراء — صورةُ الفاتورة الورقية أو ملفُها من المورّد.
+// الملفُ نفسُه على القرص داخل volume ، وهاد السطرُ إشارةٌ إليه وسجلُ مَن رفعَه ومتى.
+// ولا Cascade على الحذف: الفواتيرُ لا تُحذف أصلاً بل تُلغى، فالمرفقُ يبقى دليلاً.
+model PurchaseInvoiceAttachment {
+  id                String          @id @default(uuid())
+  purchaseInvoiceId String
+  purchaseInvoice   PurchaseInvoice @relation(fields: [purchaseInvoiceId], references: [id])
+
+  filePath String // المسارُ على القرص — داخليٌّ ولا يُرسل للفرونت
+  fileName String // الاسمُ الأصليُّ للعرض والتنزيل
+  fileSize Int
+  mimeType String
+
+  uploadedByUserId String
+  uploadedAt       DateTime @default(now())
+
+  @@index([purchaseInvoiceId])
+  @@map("purchase_invoice_attachments")
   @@schema("warehouse")
 }
 
