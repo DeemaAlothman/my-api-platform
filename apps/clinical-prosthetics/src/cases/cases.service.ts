@@ -225,6 +225,21 @@ export class CasesService {
         select: { status: true },
       });
       if (!c || c.status === 'CANCELLED') return;
+
+      // حالةٌ رفضتها اللجنةُ لا تتقدَّم — لا بقياسٍ ولا بتركيبٍ ولا بتسليم.
+      //
+      // والمنعُ هنا لا عند كلِّ فعلٍ على حدة: هذه الدالةُ هي البابُ الوحيدُ
+      // لتقدُّم المرحلة، فحارسٌ فيها يُغلِقها كلَّها، ولا يُنسى بابٌ يُفتَح غداً.
+      // وهي عينُ الموضع الذي يَقف عنده الملغى.
+      const review = await this.prisma.committeeReview.findUnique({
+        where: { caseId },
+        select: { finalDecision: true },
+      }).catch(() => null);
+      if (review?.finalDecision === 'REJECTED') {
+        this.logger.log(`autoAdvanceStatus skipped: case=${caseId} رُفضت بقرار اللجنة`);
+        return;
+      }
+
       const currentIdx = this.STATUS_ORDER.indexOf(c.status as string);
       const targetIdx  = this.STATUS_ORDER.indexOf(targetStatus);
       if (targetIdx <= currentIdx) return;
@@ -1126,10 +1141,47 @@ export class CasesService {
     });
   }
 
+  /**
+   * قرارُ اللجنة النهائي.
+   *
+   * وكان سطرَ تسجيلٍ لا بوابة: يُكتَب القرارُ ولا يَتفرَّع عليه شيء، والحالةُ
+   * تتقدَّم للأمام ولو كان رفضاً. و163 قراراً سُجِّلت كلُّها «موافَق» — منها
+   * أربعةٌ على حالاتٍ مكتوبٌ فيها أن الطرف **غير مناسب**، وواحدةٌ منها بلغت
+   * التركيب. فصار القرارُ يَحكم، ويُفحَص قبل أن يُقبَل.
+   */
   async committeeDecide(caseId: string, dto: CommitteeDecideDto, userId: string) {
-    await this.findCaseOrThrow(caseId);
-    await this.autoAdvanceStatus(caseId, 'COMMITTEE_REVIEW'); // تمت المعاينة
-    return this.prisma.committeeReview.upsert({
+    const kase = await this.prisma.prostheticsCase.findFirst({
+      where: { id: caseId, deletedAt: null },
+      select: { id: true, caseNumber: true, prosthesisSuitable: true },
+    });
+    if (!kase) throw new NotFoundException({ code: 'CASE_NOT_FOUND', message: 'الحالة غير موجودة' });
+
+    // تقييمُ المناسبة يَسبق القرار — ولا يُقرَّر على ما لم يُسأل عنه. وتسعٌ
+    // وعشرون حالةً قُرِّرت بلا تقييم، فلم يُعرَف بعدها أيُّها كانت غيرَ مناسبة.
+    if (kase.prosthesisSuitable === null || kase.prosthesisSuitable === undefined) {
+      throw new BadRequestException({
+        code: 'SUITABILITY_REQUIRED_BEFORE_DECISION',
+        message: 'سجّل أولاً هل الطرف مناسب للمريض أم لا — لا يُتَّخذ قرار قبل تقييم المناسبة',
+      });
+    }
+
+    // الموافقةُ على حالةٍ غيرِ مناسبة تناقضٌ صريح. والعكسُ (رفضٌ مع مناسبة)
+    // يُمرَّر: الرفضُ قد يكون لتمويلٍ أو لحال المريض لا لعدم المناسبة.
+    if (dto.decision === 'APPROVED' && kase.prosthesisSuitable === false) {
+      throw new BadRequestException({
+        code: 'DECISION_CONTRADICTS_SUITABILITY',
+        message: 'لا يمكن اعتماد حالة مسجَّل فيها أن الطرف غير مناسب — غيّر القرار أو راجع تقييم المناسبة',
+      });
+    }
+
+    const isRejected = dto.decision === 'REJECTED';
+
+    // الرفضُ لا يُقدِّم الحالة. وما سواه يُقدِّمها إلى مرحلة اللجنة كما كان.
+    if (!isRejected) {
+      await this.autoAdvanceStatus(caseId, 'COMMITTEE_REVIEW'); // تمت المعاينة
+    }
+
+    const review = await this.prisma.committeeReview.upsert({
       where: { caseId },
       create: {
         caseId,
@@ -1145,6 +1197,68 @@ export class CasesService {
         decidedByUserId: userId,
       },
     });
+
+    if (isRejected) await this.notifyCaseRejected(caseId, kase.caseNumber, userId, dto.finalSummary);
+    return review;
+  }
+
+  /**
+   * إشعارُ فريقِ الحالة برفضها — المركِّبون والمعالجون والأطباءُ المشرفون.
+   *
+   * ومعرِّفاتُهم معرِّفاتُ **موظفين** لا مستخدمين، فتُترجَم قبل الإرسال. ومن
+   * لا حسابَ له لا يُشعَر، ولا يُشعَر صاحبُ القرار بقراره.
+   */
+  private async notifyCaseRejected(
+    caseId: string, caseNumber: string, actorUserId: string, summary?: string,
+  ): Promise<void> {
+    try {
+      const c = await this.prisma.prostheticsCase.findFirst({
+        where: { id: caseId },
+        select: {
+          prosthetistIds: true, physiotherapistIds: true, supervisingDoctorIds: true,
+          prosthetistId: true, physiotherapistId: true, supervisingDoctorId: true,
+        },
+      });
+      if (!c) return;
+
+      // المصفوفاتُ حديثة، والحقولُ المفردةُ تبقى للحالات التي سبقتها
+      const employeeIds = [...new Set([
+        ...c.prosthetistIds, ...c.physiotherapistIds, ...c.supervisingDoctorIds,
+        c.prosthetistId, c.physiotherapistId, c.supervisingDoctorId,
+      ].filter(Boolean))] as string[];
+      if (!employeeIds.length) return;
+
+      const rows = await this.prisma.$queryRawUnsafe<Array<{ userId: string }>>(
+        `SELECT DISTINCT e."userId" FROM users.employees e
+         WHERE e.id = ANY($1::text[]) AND e."userId" IS NOT NULL AND e."deletedAt" IS NULL`,
+        employeeIds,
+      ).catch(() => [] as Array<{ userId: string }>);
+
+      const message = `رُفضت حالة الأطراف ${caseNumber} بقرار اللجنة`
+        + (summary?.trim() ? `. السبب: ${summary.trim()}` : '')
+        + ' — لا تتقدّم مراحلها (قياس/تركيب/تسليم) بعد الآن';
+
+      for (const { userId } of rows) {
+        if (!userId || userId === actorUserId) continue;
+        await this.prisma.$executeRawUnsafe(
+          `INSERT INTO users.notifications (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", data, "createdAt")
+           VALUES (gen_random_uuid()::text, $1, 'GENERAL'::"users"."NotificationType", $2, $2, $3, $3, $4::jsonb, NOW())`,
+          userId,
+          'رُفضت حالة أطراف',
+          message,
+          JSON.stringify({
+            type: 'PROSTHETICS_CASE_REJECTED',
+            caseId, caseNumber,
+            link: `/prosthetics/cases/${caseId}`,
+          }),
+        ).catch((e) => {
+          this.logger.error(`إشعار رفض الحالة ${caseNumber} فشل للمستخدم ${userId}: ${e?.message ?? e}`);
+        });
+      }
+    } catch (err: any) {
+      // الإشعارُ لا يُبطِل القرار
+      this.logger.error(`notifyCaseRejected failed for ${caseId}: ${err?.message ?? err}`);
+    }
   }
 
   async committeeSign(caseId: string, dto: CommitteeSignDto, userId: string, ip: string) {

@@ -29,13 +29,18 @@ export class ExchangeRateReminderService {
     }
     if (missing.length === 0) return;
 
+    // الجمهورُ أصحابُ **إدارة العملات** لا أصحابُ الاعتماد المالي للطلبات.
+    //
+    // كان يُرسَل لأصحاب `requests:cfo-approve`، وهي صلاحيةُ البتِّ في الطلبات لا
+    // تسجيلِ سعرِ الصرف — فوصل المديرَ التنفيذيَّ يومياً تذكيرٌ بعملٍ ليس له،
+    // ولا يَملك شاشتَه أصلاً. ومن يُسجِّل السعرَ هو من يُذكَّر به.
     const cfoUsers = await this.prisma.$queryRaw<Array<{ userId: string }>>`
       SELECT DISTINCT u.id as "userId"
       FROM users.users u
       JOIN users.user_roles ur ON ur."userId" = u.id
       JOIN users.role_permissions rp ON rp."roleId" = ur."roleId"
       JOIN users.permissions p ON p.id = rp."permissionId"
-      WHERE p.name = 'requests:cfo-approve' AND u.status = 'ACTIVE'
+      WHERE p.name = 'warehouse.currencies.manage' AND u.status = 'ACTIVE'
     `.catch(() => [] as Array<{ userId: string }>);
     if (cfoUsers.length === 0) return;
 
