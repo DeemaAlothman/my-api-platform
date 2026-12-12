@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { buildDateRangeFilter } from '../common/date-range';
 import { InventoryCountsService } from '../inventory-counts/inventory-counts.service';
 import { AdjustStockDto, StockDirection } from './dto/stock.dto';
 
@@ -83,12 +84,19 @@ export class StockService {
     }));
   }
 
-  async listMovements(query: { warehouseIds?: string[]; itemId?: string; page?: number; limit?: number }) {
+  async listMovements(query: {
+    warehouseIds?: string[]; itemId?: string;
+    dateFrom?: string; dateTo?: string;
+    page?: number; limit?: number;
+  }) {
     const page = Math.max(1, query.page || 1);
     const limit = Math.min(100, Math.max(1, query.limit || 20));
     const where: any = {};
     if (query.warehouseIds?.length) where.warehouseId = { in: query.warehouseIds };
     if (query.itemId) where.itemId = query.itemId;
+    // تاريخ الحركة هو createdAt ، وهو العمود الزمني الوحيد على الجدول.
+    const movedRange = buildDateRangeFilter(query.dateFrom, query.dateTo);
+    if (movedRange) where.createdAt = movedRange;
 
     const [items, total] = await Promise.all([
       this.prisma.stockMovement.findMany({

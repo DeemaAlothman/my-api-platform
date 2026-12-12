@@ -30,11 +30,13 @@ export class PurchasingController {
     @Query('status') status?: string,
     @Query('supplierId') supplierId?: string,
     @Query('warehouseId') warehouseId?: string,
+    @Query('dateFrom') dateFrom?: string,
+    @Query('dateTo') dateTo?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
   ) {
     const result = await this.service.list({
-      status, supplierId, warehouseId,
+      status, supplierId, warehouseId, dateFrom, dateTo,
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
     });

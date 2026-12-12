@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { buildDateRangeFilter } from '../common/date-range';
 import { CurrenciesService } from '../currencies/currencies.service';
 import { InventoryCountsService } from '../inventory-counts/inventory-counts.service';
 import {
@@ -119,13 +120,20 @@ export class PurchasingService {
     return this.attachBaseCurrencyTotals(invoice);
   }
 
-  async list(query: { status?: string; supplierId?: string; warehouseId?: string; page?: number; limit?: number }) {
+  async list(query: {
+    status?: string; supplierId?: string; warehouseId?: string;
+    dateFrom?: string; dateTo?: string;
+    page?: number; limit?: number;
+  }) {
     const page = Math.max(1, query.page || 1);
     const limit = Math.min(100, Math.max(1, query.limit || 20));
     const where: any = {};
     if (query.status) where.status = query.status;
     if (query.supplierId) where.supplierId = query.supplierId;
     if (query.warehouseId) where.warehouseId = query.warehouseId;
+    // تاريخ الفاتورة هو invoiceDate لا createdAt ، فهو المعتمَد محاسبياً.
+    const invoiceRange = buildDateRangeFilter(query.dateFrom, query.dateTo);
+    if (invoiceRange) where.invoiceDate = invoiceRange;
 
     const [items, total] = await Promise.all([
       this.prisma.purchaseInvoice.findMany({

@@ -1,5 +1,6 @@
 import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { buildDateRangeFilter } from '../common/date-range';
 import { InventoryCountsService } from '../inventory-counts/inventory-counts.service';
 import {
   CreateMaterialRequestDto, ApproveMaterialRequestDto, RejectMaterialRequestDto, IssueMaterialRequestDto,
@@ -311,12 +312,19 @@ export class MaterialRequestsService {
     return request;
   }
 
-  async list(query: { status?: string; warehouseId?: string; page?: number; limit?: number }) {
+  async list(query: {
+    status?: string; warehouseId?: string;
+    dateFrom?: string; dateTo?: string;
+    page?: number; limit?: number;
+  }) {
     const page = Math.max(1, query.page || 1);
     const limit = Math.min(100, Math.max(1, query.limit || 20));
     const where: any = {};
     if (query.status) where.status = query.status;
     if (query.warehouseId) where.warehouseId = query.warehouseId;
+    // تاريخ الطلب = تاريخ تقديمه (createdAt) ، والمدى مغلَق الطرفين بتوقيت الشركة.
+    const createdRange = buildDateRangeFilter(query.dateFrom, query.dateTo);
+    if (createdRange) where.createdAt = createdRange;
 
     const [items, total] = await Promise.all([
       this.prisma.materialRequest.findMany({

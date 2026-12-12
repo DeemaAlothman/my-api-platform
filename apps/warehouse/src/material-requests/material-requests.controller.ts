@@ -61,11 +61,13 @@ export class MaterialRequestsController {
   list(
     @Query('status') status?: string,
     @Query('warehouseId') warehouseId?: string,
+    @Query('dateFrom') dateFrom?: string,
+    @Query('dateTo') dateTo?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
   ) {
     return this.service.list({
-      status, warehouseId,
+      status, warehouseId, dateFrom, dateTo,
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
     });
