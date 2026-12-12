@@ -7,7 +7,11 @@ export class MaterialRequestItemInputDto {
 }
 
 export class CreateMaterialRequestDto {
-  @IsString() @IsNotEmpty() warehouseId: string;
+  /**
+   * اختياريٌّ: الموظفُ يَطلب المادة ولا يَعرف من أيِّ مستودعٍ تُصرَف، وأمينُ
+   * المستودع يُحدِّده عند الاعتماد. وكان إلزامُه يَجعل الطالبَ يُخمِّن.
+   */
+  @IsOptional() @IsString() @IsNotEmpty() warehouseId?: string;
   @IsOptional() @IsString() referenceType?: string; // افتراضياً MANUAL — PROSTHETICS_CASE لاحقاً
   @IsOptional() @IsString() referenceId?: string;
   @IsOptional() @IsString() departmentId?: string;
@@ -35,6 +39,14 @@ export class ApproveItemInputDto {
 }
 
 export class ApproveMaterialRequestDto {
+  /**
+   * مستودعُ الصرف — يُحدِّده أمينُ المستودع عند الاعتماد.
+   *
+   * إلزاميٌّ متى كان الطلبُ بلا مستودع، ويُحفَظ على الطلب **قبل** أيِّ حجز:
+   * فالحجزُ والصرفُ من مستودعٍ غيرِ مكتوبٍ على الطلب لا يُراجَع بعدها.
+   */
+  @IsOptional() @IsString() @IsNotEmpty() warehouseId?: string;
+
   // إذا لم تُرسل items، يُعتمد كامل requestedQty لكل بند (مقيَّد بالمتاح فعلياً)
   @IsOptional()
   @IsArray()
@@ -105,4 +117,9 @@ export class CreateFromPartCodeDto {
   @IsOptional() @IsString() referenceId?: string;
   @IsString() @IsNotEmpty() requestedByUserId: string;
   @IsOptional() @IsString() notes?: string;
+}
+
+// رفضُ صاحبِ الطلب للاعتماد الجزئي — السببُ اختياريٌّ ويُحفَظ في `rejectionReason`
+export class DeclineMaterialRequestDto {
+  @IsOptional() @IsString() reason?: string;
 }

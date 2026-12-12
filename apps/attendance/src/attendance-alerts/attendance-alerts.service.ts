@@ -54,10 +54,48 @@ export class AttendanceAlertsService {
     });
   }
 
+  /**
+   * معرِّفاتُ الموظفين الذين يُطابِق أحدُ أسمائهم أو رقمُهم الوظيفيُّ نصَّ البحث.
+   *
+   * والأسماءُ في `users` والتنبيهاتُ في `attendance` — قاعدتان منفصلتان لا
+   * يَجمعهما استعلامُ Prisma واحد. فتُجلَب المعرِّفاتُ أولاً ثم تُفلتَر بها
+   * التنبيهات، **فتقع الفلترةُ قبل التقسيم لصفحات** ويَصدُق العدُّ الكلي.
+   */
+  private async searchEmployeeIds(term: string): Promise<string[]> {
+    const q = `%${term.trim()}%`;
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id FROM users.employees
+       WHERE "deletedAt" IS NULL
+         AND ("firstNameAr" ILIKE $1 OR "lastNameAr" ILIKE $1
+           OR "firstNameEn" ILIKE $1 OR "lastNameEn" ILIKE $1
+           OR "employeeNumber" ILIKE $1
+           OR TRIM(COALESCE("firstNameAr",'') || ' ' || COALESCE("lastNameAr",'')) ILIKE $1
+           OR TRIM(COALESCE("firstNameEn",'') || ' ' || COALESCE("lastNameEn",'')) ILIKE $1)`,
+      q,
+    ).catch((e) => {
+      this.logger.error(`بحث أسماء الموظفين فشل: ${(e as any)?.message ?? e}`);
+      return [] as Array<{ id: string }>;
+    });
+    return rows.map((r) => r.id);
+  }
+
+  /** شرطُ البحث: اسمُ الموظف أو رقمُه، أو نصُّ التنبيه — بـOR. */
+  private async buildSearchOr(term?: string): Promise<any[] | null> {
+    if (!term?.trim()) return null;
+    const q = term.trim();
+    const employeeIds = await this.searchEmployeeIds(q);
+    return [
+      ...(employeeIds.length ? [{ employeeId: { in: employeeIds } }] : []),
+      { message:   { contains: q, mode: 'insensitive' } },
+      { messageAr: { contains: q, mode: 'insensitive' } },
+    ];
+  }
+
   async findAll(filters?: {
     employeeId?: string;
     type?: string;
     status?: string;
+    search?: string;
     dateFrom?: string;
     dateTo?: string;
     page?: number | string;
@@ -68,6 +106,10 @@ export class AttendanceAlertsService {
     if (filters?.employeeId) where.employeeId = filters.employeeId;
     if (filters?.type) where.alertType = filters.type;
     if (filters?.status) where.status = filters.status;
+    // `OR` مستقلٌّ عن `employeeId` أعلاه وعن استثناء المعفيين أدناه، فيُجمَع
+    // معهما بـAND: المعفيُّ لا يَظهر في البحث ولو طابق اسمُه
+    const searchOr = await this.buildSearchOr(filters?.search);
+    if (searchOr) where.OR = searchOr;
     if (filters?.dateFrom || filters?.dateTo) {
       where.date = {};
       if (filters.dateFrom) where.date.gte = new Date(filters.dateFrom);
@@ -249,6 +291,7 @@ export class AttendanceAlertsService {
   async getMyTeamAlerts(managerEmployeeId: string, filters?: {
     type?: string;
     status?: string;
+    search?: string;
     dateFrom?: string;
     dateTo?: string;
     page?: number | string;
@@ -273,6 +316,10 @@ export class AttendanceAlertsService {
     const where: any = { employeeId: { in: visibleIds } };
     if (filters?.type) where.alertType = filters.type;
     if (filters?.status) where.status = filters.status;
+    // يُجمَع بـAND مع قصرِ القائمة على المرؤوسين: فلا يَرى المديرُ بالبحث
+    // تنبيهَ من ليس من فريقه
+    const teamSearchOr = await this.buildSearchOr(filters?.search);
+    if (teamSearchOr) where.OR = teamSearchOr;
     if (filters?.dateFrom || filters?.dateTo) {
       where.date = {};
       if (filters.dateFrom) where.date.gte = new Date(filters.dateFrom);

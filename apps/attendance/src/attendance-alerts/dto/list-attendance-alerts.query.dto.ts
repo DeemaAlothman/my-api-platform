@@ -34,4 +34,14 @@ export class ListAttendanceAlertsQueryDto {
   @IsOptional()
   @IsDateString()
   dateTo?: string;
+
+  /**
+   * بحثٌ حرٌّ بلا تمييزٍ لحالة الأحرف، يُطابِق أيَّ واحدٍ من:
+   * اسمِ الموظف (عربيّه وإنكليزيّه) ورقمِه الوظيفي، أو نصِّ التنبيه.
+   *
+   * وكان يُرَدُّ بـ400 لأنه غيرُ معرَّفٍ هنا — والواجهةُ تُرسله.
+   */
+  @IsOptional()
+  @IsString()
+  search?: string;
 }

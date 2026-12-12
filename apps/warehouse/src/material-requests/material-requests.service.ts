@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { InventoryCountsService } from '../inventory-counts/inventory-counts.service';
 import {
@@ -17,6 +17,7 @@ const MATERIAL_REQUEST_STATUS_AR: Record<string, string> = {
   REJECTED: 'مرفوض',
   PARTIALLY_ISSUED: 'مُسلَّم جزئياً',
   ISSUED: 'مُسلَّم',
+  RECEIVED: 'أُكِّد الاستلام',
   CANCELLED: 'ملغى',
 };
 
@@ -52,6 +53,137 @@ export class MaterialRequestsService {
    * والأصنافُ لا تُرَدُّ إلا مع مستودعٍ بعينه: قائمةُ الأصناف كلِّها بلا مستودعٍ
    * لا تُفيد طالباً، وتُثقِل النداءَ بلا حاجة.
    */
+  /**
+   * إقرارُ صاحبِ الطلب بالاستلام — آخرُ المسار.
+   *
+   * والصرفُ وحدَه لا يَعني أن المادةَ بلغت يدَ طالبها: سُجِّل الصرفُ وبقيت على
+   * الرفّ، أو أُخِذت غيرُ ما طُلِب. فيبقى الطلبُ مفتوحاً حتى يُقِرَّ صاحبُه.
+   *
+   * ولصاحبِ الطلب وحدَه: إقرارُ غيرِه بالاستلام ليس إقراراً.
+   */
+  async confirmReceipt(id: string, userId: string) {
+    const request = await this.findOne(id);
+    if (request.requestedByUserId !== userId) {
+      throw new ForbiddenException({
+        code: 'NOT_REQUESTER', message: 'تأكيد الاستلام لصاحب الطلب فقط',
+      });
+    }
+    if (request.status !== 'ISSUED') {
+      throw new ConflictException({
+        code: 'REQUEST_NOT_ISSUED',
+        message: `لا يُؤكَّد استلام طلب حالته ${request.status} — التأكيد بعد الصرف الكامل فقط`,
+      });
+    }
+
+    // مشروطٌ بالحالة في جملة التحديث نفسِها: نقرتان متزامنتان لا تُنفَّذ منهما
+    // إلا الأولى، فلا يُسجَّل إقرارانِ على استلامٍ واحد
+    const updated = await this.prisma.materialRequest.updateMany({
+      where: { id, status: 'ISSUED' },
+      data: { status: 'RECEIVED', receivedAt: new Date() },
+    });
+    if (updated.count !== 1) {
+      throw new ConflictException({
+        code: 'REQUEST_NOT_ISSUED', message: 'تبدّلت حالة الطلب للتوّ — راجعها',
+      });
+    }
+
+    await this.notifyApprovers(
+      request, 'تأكيد استلام مواد',
+      `أكّد صاحب الطلب (${request.documentNo}) استلام ما صُرِف له`,
+      'MATERIAL_REQUEST_RECEIVED', userId,
+    );
+    return this.findOne(id);
+  }
+
+  /**
+   * رفضُ صاحبِ الطلب للاعتماد الجزئي.
+   *
+   * طلبَ عشراً فاعتُمدت ثلاث، وثلاثٌ لا تَنفعه. فبدل أن تبقى محجوزةً لا تُصرَف
+   * ولا تُتاح لغيره، يَرفضها فتُفَكُّ حجوزُها وتَعود متاحةً كما كانت.
+   *
+   * 🔴 وفكُّ الحجز هو جوهرُ العملية: إلغاءٌ بلا فكٍّ يَترك كمياتٍ محجوزةً لطلبٍ
+   * ملغى، فتَظهر غيرَ متاحةٍ لأحدٍ ولا يُعرَف لمن حُجِزت.
+   */
+  async decline(id: string, reason: string | undefined, userId: string) {
+    const request = await this.findOne(id);
+    if (request.requestedByUserId !== userId) {
+      throw new ForbiddenException({
+        code: 'NOT_REQUESTER', message: 'رفض الاعتماد الجزئي لصاحب الطلب فقط',
+      });
+    }
+    if (request.status !== 'PARTIALLY_APPROVED') {
+      throw new ConflictException({
+        code: 'REQUEST_NOT_PARTIALLY_APPROVED',
+        message: `لا يُرفَض طلب حالته ${request.status} — الرفض للاعتماد الجزئي فقط`,
+      });
+    }
+    const warehouseId = request.warehouseId;
+    if (!warehouseId) {
+      throw new ConflictException({
+        code: 'WAREHOUSE_MISSING', message: 'الطلب بلا مستودع — تعذّر فكّ الحجز',
+      });
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      // الحالةُ أولاً ومشروطةً: من ظفر بها يُكمِل، ولا يُفَكُّ حجزٌ مرتين
+      const closed = await tx.materialRequest.updateMany({
+        where: { id, status: 'PARTIALLY_APPROVED' },
+        data: { status: 'CANCELLED', rejectionReason: reason?.trim() || 'رفض صاحب الطلب الاعتماد الجزئي' },
+      });
+      if (closed.count !== 1) {
+        throw new ConflictException({
+          code: 'REQUEST_NOT_PARTIALLY_APPROVED', message: 'تبدّلت حالة الطلب للتوّ — راجعها',
+        });
+      }
+
+      for (const line of request.items as any[]) {
+        // المحجوزُ هو المعتمَدُ ناقصاً ما صُرِف منه فعلاً
+        const held = Number(line.approvedQty) - Number(line.issuedQty);
+        if (held <= 0) continue;
+
+        const updated = await tx.$queryRawUnsafe<Array<{ onHandQty: string }>>(
+          `UPDATE warehouse.stock_balances
+           SET "reservedQty" = GREATEST(0, "reservedQty" - $3), "updatedAt" = NOW()
+           WHERE "warehouseId" = $1 AND "itemId" = $2
+           RETURNING "onHandQty"`,
+          warehouseId, line.itemId, held,
+        );
+        if (!updated.length) continue;
+
+        await tx.stockMovement.create({
+          data: {
+            itemId: line.itemId,
+            warehouseId,
+            movementType: 'RESERVE',
+            onHandDelta: 0,
+            reservedDelta: -held,            // سالبٌ = فكُّ حجز
+            balanceAfter: updated[0].onHandQty,
+            documentType: 'MATERIAL_REQUEST',
+            documentId: id,
+            referenceType: request.referenceType,
+            referenceId: request.referenceId,
+            performedByUserId: userId,
+          },
+        });
+
+        // المعتمَدُ يُردُّ إلى ما صُرِف: ما لم يُصرَف لم يَعُد معتمَداً
+        await tx.materialRequestItem.update({
+          where: { id: line.id },
+          data: { approvedQty: line.issuedQty },
+        });
+      }
+    });
+
+    await this.notifyApprovers(
+      request, 'رُفض اعتماد جزئي',
+      `رفض صاحب الطلب (${request.documentNo}) الاعتماد الجزئي`
+        + (reason?.trim() ? `. السبب: ${reason.trim()}` : '')
+        + ' — فُكّت الحجوزات وعادت الكميات متاحة',
+      'MATERIAL_REQUEST_DECLINED', userId,
+    );
+    return this.findOne(id);
+  }
+
   // ── الإشعارات ─────────────────────────────────────────────────────────────
 
   /**
@@ -66,6 +198,23 @@ export class MaterialRequestsService {
     ).catch((e) => {
       this.logger.error(`إشعار طلب المواد فشل للمستخدم ${userId}: ${e?.message ?? e}`);
     });
+  }
+
+  /** خبرٌ لأصحابِ الاعتماد عن فعلِ صاحبِ الطلب — ولا يُخبَر الفاعلُ بفعله. */
+  private async notifyApprovers(
+    request: { id: string; documentNo: string },
+    titleAr: string, messageAr: string, type: string, actorUserId: string,
+  ): Promise<void> {
+    for (const userId of await this.approverUserIds()) {
+      if (userId === actorUserId) continue;
+      await this.notify(userId, titleAr, messageAr, {
+        type,
+        materialRequestId: request.id,
+        documentNo: request.documentNo,
+        link: materialRequestLink(request.id),
+        detailLink: materialRequestLink(request.id),
+      });
+    }
   }
 
   /** أصحابُ صلاحيةِ الاعتماد — هم من يُنتظَر منهم النظرُ في الطلب. */
@@ -98,7 +247,7 @@ export class MaterialRequestsService {
         userId,
         'طلب مواد بانتظار نظرك',
         `طلب مواد جديد (${request.documentNo}) بانتظار الاعتماد`,
-        { type: 'MATERIAL_REQUEST_SUBMITTED', materialRequestId: request.id, documentNo: request.documentNo, link: materialRequestLink(request.id) },
+        { type: 'MATERIAL_REQUEST_SUBMITTED', materialRequestId: request.id, documentNo: request.documentNo, link: materialRequestLink(request.id), detailLink: materialRequestLink(request.id) },
       );
     }
   }
@@ -116,7 +265,7 @@ export class MaterialRequestsService {
       request.requestedByUserId,
       'تغيّرت حالة طلب المواد',
       `طلبك (${request.documentNo}) صار: ${label}${extra ? ` — ${extra}` : ''}`,
-      { type: 'MATERIAL_REQUEST_STATUS_CHANGED', materialRequestId: request.id, documentNo: request.documentNo, status, link: materialRequestLink(request.id) },
+      { type: 'MATERIAL_REQUEST_STATUS_CHANGED', materialRequestId: request.id, documentNo: request.documentNo, status, link: materialRequestLink(request.id), detailLink: materialRequestLink(request.id) },
     );
   }
 
@@ -127,17 +276,26 @@ export class MaterialRequestsService {
       orderBy: { name: 'asc' },
     });
 
-    if (!warehouseId) return { warehouses, items: [] };
-
     // الصنفُ يُعرَض وإن كان رصيدُه صفراً: الطلبُ قد يَنتظر توريداً، ومنعُه لأن
     // الرفَّ فارغٌ اليومَ يَمنع التخطيطَ لا السرقة.
+    //
+    // وبلا مستودعٍ تُرَدُّ الأصنافُ كلُّها: الطالبُ لا يَختار مستودعاً أصلاً،
+    // يَختار تصنيفاً ثم مادة، وأمينُ المستودع يُحدِّد من أين تُصرَف.
     const items = await this.prisma.item.findMany({
       where: {
         isActive: true,
         deletedAt: null,
-        balances: { some: { warehouseId } },
+        ...(warehouseId ? { balances: { some: { warehouseId } } } : {}),
       },
-      select: { id: true, name: true, nameAr: true, sku: true, partCode: true },
+      select: {
+        id: true, name: true, nameAr: true, sku: true, partCode: true,
+        // التصنيفُ والوحدةُ ليسا كميةً ولا سعراً: بهما يُفرَز الاختيارُ ويُفهَم
+        // «٣» أهي ثلاثُ حبّاتٍ أم ثلاثُ علب
+        categoryId: true,
+        category: { select: { id: true, name: true, nameAr: true } },
+        unitId: true,
+        unit: { select: { id: true, name: true, symbol: true } },
+      },
       orderBy: [{ nameAr: 'asc' }, { name: 'asc' }],
     });
 
@@ -183,8 +341,12 @@ export class MaterialRequestsService {
 
   // 1) تقديم طلب مواد → SUBMITTED (بدون أي حجز بعد)
   async create(dto: CreateMaterialRequestDto, userId: string) {
-    const warehouse = await this.prisma.warehouse.findUnique({ where: { id: dto.warehouseId } });
-    if (!warehouse) throw new NotFoundException({ code: 'WAREHOUSE_NOT_FOUND', message: 'المستودع غير موجود' });
+    // المستودعُ اختياريٌّ عند الطلب: يُحدِّده أمينُ المستودع عند الاعتماد.
+    // وإن أُرسِل فُحِص، فمعرِّفٌ خاطئٌ يُرَدّ هنا لا بعد الاعتماد.
+    if (dto.warehouseId) {
+      const warehouse = await this.prisma.warehouse.findUnique({ where: { id: dto.warehouseId } });
+      if (!warehouse) throw new NotFoundException({ code: 'WAREHOUSE_NOT_FOUND', message: 'المستودع غير موجود' });
+    }
     // بندٌ واحدٌ على الأقل، أو ملاحظةٌ تَصف المطلوب بالكلام. ومن لا يَعرف اسمَ
     // المادة في الكتالوج يَكتبها، ويُحوِّلها أمينُ المستودع أصنافاً عند التصحيح.
     const hasItems = !!dto.items?.length;
@@ -362,7 +524,26 @@ export class MaterialRequestsService {
     if (request.status !== 'SUBMITTED') {
       throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'الطلب ليس بانتظار الاعتماد' });
     }
-    await this.inventoryCounts.assertWarehouseNotFrozen(request.warehouseId);
+    // مستودعُ الصرف: المحفوظُ على الطلب، أو الذي يُحدِّده أمينُ المستودع الآن.
+    // وبلا واحدٍ منهما لا حجزَ ولا صرف — ولا يُخمَّن مستودعٌ نيابةً عن أحد.
+    const warehouseId = request.warehouseId ?? dto.warehouseId;
+    if (!warehouseId) {
+      throw new BadRequestException({
+        code: 'WAREHOUSE_REQUIRED_FOR_APPROVAL',
+        message: 'هذا الطلب بلا مستودع — حدّد مستودع الصرف لاعتماده',
+      });
+    }
+    if (!request.warehouseId) {
+      const wh = await this.prisma.warehouse.findFirst({ where: { id: warehouseId, isActive: true } });
+      if (!wh) {
+        throw new BadRequestException({ code: 'WAREHOUSE_NOT_FOUND', message: 'المستودع غير موجود أو غير فعّال' });
+      }
+      // يُحفَظ **قبل** أيِّ حجز: حجزٌ من مستودعٍ غيرِ مكتوبٍ على الطلب لا يُراجَع بعدها
+      await this.prisma.materialRequest.update({ where: { id }, data: { warehouseId } });
+      request.warehouseId = warehouseId;
+    }
+
+    await this.inventoryCounts.assertWarehouseNotFrozen(warehouseId);
 
     const overrideMap = new Map((dto.items ?? []).map((i) => [i.itemId, i.approvedQty]));
 
@@ -382,7 +563,7 @@ export class MaterialRequestsService {
         const balRows = await tx.$queryRawUnsafe<Array<{ onHandQty: string; reservedQty: string }>>(
           `SELECT "onHandQty", "reservedQty" FROM warehouse.stock_balances
            WHERE "warehouseId" = $1 AND "itemId" = $2 FOR UPDATE`,
-          request.warehouseId, line.itemId,
+          warehouseId, line.itemId,
         );
         const onHand = balRows.length ? parseFloat(balRows[0].onHandQty) : 0;
         const reserved = balRows.length ? parseFloat(balRows[0].reservedQty) : 0;
@@ -398,13 +579,13 @@ export class MaterialRequestsService {
            SET "reservedQty" = "reservedQty" + $3, "updatedAt" = NOW()
            WHERE "warehouseId" = $1 AND "itemId" = $2
            RETURNING "onHandQty", "reservedQty"`,
-          request.warehouseId, line.itemId, grantQty,
+          warehouseId, line.itemId, grantQty,
         );
 
         await tx.stockMovement.create({
           data: {
             itemId: line.itemId,
-            warehouseId: request.warehouseId,
+            warehouseId: warehouseId,
             movementType: 'RESERVE',
             onHandDelta: 0,
             reservedDelta: grantQty,
@@ -455,7 +636,17 @@ export class MaterialRequestsService {
     if (!['APPROVED', 'PARTIALLY_APPROVED', 'PARTIALLY_ISSUED'].includes(request.status)) {
       throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'الطلب ليس بحالة يمكن الصرف منها' });
     }
-    await this.inventoryCounts.assertWarehouseNotFrozen(request.warehouseId);
+    // لا يُصرَف من طلبٍ بلا مستودع. ولا يقع عملياً — الاعتمادُ يُلزِمه — لكنه
+    // يُفحَص بدل أن يُفترَض: المفترَضُ يَسقط يوماً بلا إنذار.
+    const issueWarehouseId = request.warehouseId;
+    if (!issueWarehouseId) {
+      throw new BadRequestException({
+        code: 'WAREHOUSE_REQUIRED_FOR_ISSUE',
+        message: 'هذا الطلب بلا مستودع — لا يمكن الصرف منه',
+      });
+    }
+
+    await this.inventoryCounts.assertWarehouseNotFrozen(issueWarehouseId);
 
     const overrideMap = new Map((dto.items ?? []).map((i) => [i.itemId, i.issuedQty]));
 
@@ -479,7 +670,7 @@ export class MaterialRequestsService {
            SET "onHandQty" = "onHandQty" - $3, "reservedQty" = "reservedQty" - $3, "updatedAt" = NOW()
            WHERE "warehouseId" = $1 AND "itemId" = $2 AND "reservedQty" >= $3
            RETURNING "onHandQty", "reservedQty"`,
-          request.warehouseId, line.itemId, requestedNow,
+          issueWarehouseId, line.itemId, requestedNow,
         );
         if (updated.length === 0) {
           // لا يفترض حدوثه إطلاقاً (الكمية محجوزة أصلاً بخطوة الاعتماد) — نتوقف بدل ما نكمل بحالة غير متسقة
@@ -489,7 +680,7 @@ export class MaterialRequestsService {
         await tx.stockMovement.create({
           data: {
             itemId: line.itemId,
-            warehouseId: request.warehouseId,
+            warehouseId: issueWarehouseId,
             movementType: 'ISSUE',
             onHandDelta: -requestedNow,
             reservedDelta: -requestedNow,

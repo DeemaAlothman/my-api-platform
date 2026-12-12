@@ -265,6 +265,7 @@ enum MaterialRequestStatus {
   REJECTED
   PARTIALLY_ISSUED
   ISSUED              // صُرف كل ما تم اعتماده
+  RECEIVED            // أقرَّ صاحبُ الطلب أنه استلم ما صُرِف — آخر المسار
   CANCELLED
 
   @@schema("warehouse")
@@ -273,8 +274,10 @@ enum MaterialRequestStatus {
 model MaterialRequest {
   id                String                @id @default(uuid())
   documentNo        String                @unique
-  warehouseId       String
-  warehouse         Warehouse             @relation(fields: [warehouseId], references: [id])
+  // اختياريٌّ عند الطلب: الموظفُ يَطلب المادةَ ولا يَعرف من أيِّ مستودعٍ تُصرَف،
+  // وأمينُ المستودع يُحدِّده عند الاعتماد فيُحفَظ هنا قبل أيِّ حجز.
+  warehouseId       String?
+  warehouse         Warehouse?            @relation(fields: [warehouseId], references: [id])
   status            MaterialRequestStatus @default(SUBMITTED)
   referenceType     String                @default("MANUAL") // PROSTHETICS_CASE / DEPARTMENT / MANUAL ...
   referenceId       String?
@@ -292,6 +295,10 @@ model MaterialRequest {
   // وفارغان في كلِّ طلبٍ لم يُمَسّ، وهو الأصل: الطلباتُ القائمةُ كلُّها غيرُ معدَّلة.
   editedByUserId String?
   editedAt       DateTime?
+
+  // إقرارُ صاحبِ الطلب بالاستلام. والصرفُ وحدَه لا يَعني أن المادةَ وصلت يدَه،
+  // فيبقى الطلبُ مفتوحاً حتى يُقِرّ.
+  receivedAt DateTime?
 
   items MaterialRequestItem[]
 

@@ -2,7 +2,7 @@ import { Controller, Get, Post, Patch, Body, Param, Query, UseGuards } from '@ne
 import { MaterialRequestsService } from './material-requests.service';
 import {
   CreateMaterialRequestDto, ApproveMaterialRequestDto, RejectMaterialRequestDto, IssueMaterialRequestDto,
-  CreateFromPartCodeDto, ReviseMaterialRequestDto,
+  CreateFromPartCodeDto, ReviseMaterialRequestDto, DeclineMaterialRequestDto,
 } from './dto/material-request.dto';
 import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard, InternalAuthGuard } from '@shared';
@@ -107,5 +107,22 @@ export class MaterialRequestsController {
   @Permission(PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_APPROVE)
   issue(@Param('id') id: string, @Body() dto: IssueMaterialRequestDto, @User() user: any) {
     return this.service.issue(id, dto, user.userId);
+  }
+
+  // ── أفعالُ صاحبِ الطلب ────────────────────────────────────────────────────
+  //
+  // صلاحيةُ الإنشاء لا صلاحيةُ الاعتماد: هذان فعلا الطالبِ لا أمينِ المستودع.
+  // وكونُهما لصاحبِ الطلب وحدَه يُفحَص في الخدمة — شرطُ مِلكيةٍ لا شرطُ صلاحية.
+
+  @Post(':id/confirm-receipt')
+  @Permission(PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_CREATE)
+  confirmReceipt(@Param('id') id: string, @User() user: any) {
+    return this.service.confirmReceipt(id, user.userId);
+  }
+
+  @Post(':id/decline')
+  @Permission(PERMISSIONS.WAREHOUSE.MATERIAL_REQUESTS_CREATE)
+  decline(@Param('id') id: string, @Body() dto: DeclineMaterialRequestDto, @User() user: any) {
+    return this.service.decline(id, dto?.reason, user.userId);
   }
 }
