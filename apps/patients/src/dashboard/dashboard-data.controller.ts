@@ -1,4 +1,5 @@
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import { companyMonthStart } from '../common/month-bounds';
 import { JwtAuthGuard } from '@shared/auth';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -20,9 +21,11 @@ export class DashboardDataController {
     if (role !== 'CEO') return {};
 
     const now = new Date();
-    const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const nextMonthStart = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    // حدودُ الشهر بتوقيت الشركة لا بتوقيت الحاوية: الحاوية UTC، فـ`new Date(y, m, 1)`
+    // كان يُعطي الثالثةَ فجراً بدمشق، فيُحسَب أوّلُ ثلاثِ ساعاتٍ من الشهر على الشهر السابق.
+    const thisMonthStart = companyMonthStart(0, now);
+    const prevMonthStart = companyMonthStart(-1, now);
+    const nextMonthStart = companyMonthStart(1, now);
     const ninetyDaysAgo = new Date(now.getTime() - 90 * 86_400_000);
 
     // مرضى جداد هذا الشهر — لازم معرّفاتهم لتوزيعهم حسب القسم تحتهم
@@ -53,10 +56,19 @@ export class DashboardDataController {
       newPatientsThisMonthDoctorExamination,
       appointmentsThisMonthByStatusRaw,
       committeeReviewByDecisionRaw,
-      physioSessionsTotal,
-      physioSessionsThisMonth,
+      physioSessionsConfirmedTotal,
+      physioSessionsConfirmedThisMonth,
       physioSessionsPatientsTotal,
       physioSessionsPatientsThisMonth,
+      physioSessionsTotal,
+      physioSessionsThisMonth,
+      physioDischargedTotal,
+      physioDischargedThisMonth,
+      orthoticsReceptionsTotal,
+      orthoticsReceptionsThisMonth,
+      orthoticsDeliveredTotal,
+      orthoticsDeliveredThisMonth,
+      orthoticsCasesByStatusRaw,
     ] = await Promise.all([
       this.prisma.patient.count({ where: { deletedAt: null, createdAt: { gte: thisMonthStart } } }),
       this.prisma.patient.count({ where: { deletedAt: null, createdAt: { gte: prevMonthStart, lt: thisMonthStart } } }),
@@ -239,9 +251,101 @@ export class DashboardDataController {
            AND s."sessionDate" >= $1 AND s."sessionDate" < $2`,
         thisMonthStart, nextMonthStart,
       ),
+
+      // كلُّ الجلسات بلا شرط تأكيد الحضور — يُطابق `GET /physio/sessions/stats`.
+      // الشرطُ القديم يبقى بعدّادٍ مستقلٍّ لأنه مطلوبُ قسم الفيزيو لشاشتهم.
+      this.count(
+        `SELECT COUNT(*)::int AS count
+         FROM clinic_physio.physio_sessions s
+         JOIN clinic_physio.physio_cases c ON c.id = s."caseId"
+         WHERE c."deletedAt" IS NULL`,
+      ),
+      this.count(
+        `SELECT COUNT(*)::int AS count
+         FROM clinic_physio.physio_sessions s
+         JOIN clinic_physio.physio_cases c ON c.id = s."caseId"
+         WHERE c."deletedAt" IS NULL
+           AND s."sessionDate" >= $1 AND s."sessionDate" < $2`,
+        thisMonthStart, nextMonthStart,
+      ),
+
+      // حالاتُ الفيزيو المخرَّجة — بلا حالات معاينة الطبيب وبلا محذوف.
+      // و`caseType` قد يكون فارغاً في صفوفٍ قديمةٍ سبقت العمود، فيُقرأ رقمُ الحالة بدلاً منه.
+      this.count(
+        `SELECT COUNT(*)::int AS count
+         FROM clinic_physio.physio_cases
+         WHERE "deletedAt" IS NULL AND status = 'DISCHARGED'::"clinic_physio"."PhysioStatus"
+           AND NOT ("caseType" = 'DOCTOR_EXAM'::"clinic_physio"."CaseType"
+                    OR ("caseType" IS NULL AND "caseNumber" LIKE 'DE-%'))`,
+      ),
+      this.count(
+        `SELECT COUNT(*)::int AS count
+         FROM clinic_physio.physio_cases
+         WHERE "deletedAt" IS NULL AND status = 'DISCHARGED'::"clinic_physio"."PhysioStatus"
+           AND NOT ("caseType" = 'DOCTOR_EXAM'::"clinic_physio"."CaseType"
+                    OR ("caseType" IS NULL AND "caseNumber" LIKE 'DE-%'))
+           AND "dischargedAt" >= $1 AND "dischargedAt" < $2`,
+        thisMonthStart, nextMonthStart,
+      ),
+
+      // المقومات — الاستقبالاتُ بتاريخ الإنشاء، والمسلَّمةُ بتاريخ التسليم.
+      this.count(
+        `SELECT COUNT(*)::int AS count FROM clinic_orthotics.orthotics_receptions
+         WHERE "deletedAt" IS NULL`,
+      ),
+      this.count(
+        `SELECT COUNT(*)::int AS count FROM clinic_orthotics.orthotics_receptions
+         WHERE "deletedAt" IS NULL AND "createdAt" >= $1 AND "createdAt" < $2`,
+        thisMonthStart, nextMonthStart,
+      ),
+      this.count(
+        `SELECT COUNT(*)::int AS count FROM clinic_orthotics.orthotics_receptions
+         WHERE "deletedAt" IS NULL AND status = 'DELIVERED'`,
+      ),
+      this.count(
+        `SELECT COUNT(*)::int AS count FROM clinic_orthotics.orthotics_receptions
+         WHERE "deletedAt" IS NULL AND "deliveredAt" >= $1 AND "deliveredAt" < $2`,
+        thisMonthStart, nextMonthStart,
+      ),
+      // `status` نصٌّ حرٌّ لا enum، وقد يَحمل صفٌّ قديمٌ رمزاً قبل إعادة التسمية،
+      // فيُحوَّل هنا كما تُحوِّله الخدمةُ نفسُها كيلا يظهر دلواً برمزٍ لا تَعرفه الواجهة.
+      this.prisma.$queryRawUnsafe<Array<{ status: string; count: number }>>(
+        `SELECT CASE status
+                  WHEN 'IN_EXAMINATION' THEN 'ASSESSMENT'
+                  WHEN 'EXAMINED'       THEN 'COMMITTEE_REVIEW'
+                  WHEN 'MEASURED'       THEN 'FITTING'
+                  ELSE status
+                END AS status,
+                COUNT(*)::int AS count
+         FROM clinic_orthotics.orthotics_receptions
+         WHERE "deletedAt" IS NULL
+         GROUP BY 1`,
+      ).catch(() => null),
     ]);
 
     const avg = avgRows?.[0]?.avg;
+
+    // المراحلُ الستُّ كلُّها تُرجَع ولو بصفر، فالواجهةُ تَرسم مفاتيحَ ثابتةً لا تَظهر
+    // وتَختفي مع البيانات. والترتيبُ ترتيبُ المسار لا ترتيبُ العدد.
+    const ORTHOTICS_STATUSES = [
+      'INTAKE', 'ASSESSMENT', 'COMMITTEE_REVIEW', 'FITTING', 'FINAL_REVIEW', 'DELIVERED',
+    ];
+    const orthoticsCasesByStatus = orthoticsCasesByStatusRaw
+      ? (() => {
+          const byStatus = new Map<string, number>(
+            orthoticsCasesByStatusRaw.map((r) => [r.status, Number(r.count)] as [string, number]),
+          );
+          const known = ORTHOTICS_STATUSES.map((status) => ({
+            status,
+            count: byStatus.get(status) ?? 0,
+          }));
+          // رمزٌ لا نَعرفه لا يُرمى بصمت: يُلحَق بالذيل ليُرى ويُعالَج.
+          const unknown = [...byStatus.entries()]
+            .filter(([status]) => !ORTHOTICS_STATUSES.includes(status))
+            .map(([status, count]) => ({ status, count }));
+          return [...known, ...unknown];
+        })()
+      : null;
 
     // تجميع حالات المواعيد بالدلاء المطلوبة — upcoming يشمل RESCHEDULED لأنه موعد مؤجَّل
     // لمستقبل لسا ما صار، مش نتيجة نهائية متل الحضور/الغياب/الإلغاء/الاعتذار
@@ -297,8 +401,18 @@ export class DashboardDataController {
         podiatryNotFittedThisMonth,
         physioSessionsTotal,
         physioSessionsThisMonth,
+        // العدّادُ القديم بشرط تأكيد الحضور — يبقى لشاشة قسم الفيزيو.
+        physioSessionsConfirmedTotal,
+        physioSessionsConfirmedThisMonth,
         physioSessionsPatientsTotal,
         physioSessionsPatientsThisMonth,
+        physioDischargedTotal,
+        physioDischargedThisMonth,
+        orthoticsReceptionsTotal,
+        orthoticsReceptionsThisMonth,
+        orthoticsDeliveredTotal,
+        orthoticsDeliveredThisMonth,
+        orthoticsCasesByStatus,
       },
     };
   }
