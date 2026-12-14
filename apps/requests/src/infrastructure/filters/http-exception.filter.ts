@@ -1,8 +1,10 @@
-import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus } from '@nestjs/common';
+import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logger } from '@nestjs/common';
 import type { Response, Request } from 'express';
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
+  private readonly logger = new Logger('GlobalExceptionFilter');
+
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
@@ -24,6 +26,18 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       } else if (typeof exceptionResponse === 'string') {
         message = exceptionResponse;
       }
+    }
+
+    // كل خطأ 5xx يُكتب بالسجل مع مساره ومن طلبه وتتبّعه الكامل. كان المعالج يبدّله
+    // بـ«An unexpected error occurred» دون أن يُسجِّل شيئاً، فلا يبقى أثر للسبب.
+    // الردّ للمستخدم لا يتغيّر: التفاصيل الداخلية لا تُكشف خارج السجل.
+    if (status >= 500) {
+      const user = (request as any).user;
+      const err = exception as any;
+      this.logger.error(
+        `${request.method} ${request.url} → ${status} (user=${user?.userId ?? '-'}) ${err?.name ?? ''}: ${err?.message ?? String(exception)}`,
+        err?.stack,
+      );
     }
 
     response.status(status).json({
