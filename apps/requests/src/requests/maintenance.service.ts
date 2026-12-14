@@ -99,24 +99,6 @@ export class MaintenanceService {
     return rows.length > 0;
   }
 
-  // هل المدير المباشر لمقدّم الطلب هو نفسه المدير التنفيذي؟ (لتفادي إرسال الطلب له مرتين)
-  private async isManagerCeo(employeeId: string): Promise<boolean> {
-    const mgrRows = await this.prisma.$queryRaw<Array<{ managerId: string | null }>>`
-      SELECT "managerId" FROM users.employees WHERE id = ${employeeId} AND "deletedAt" IS NULL LIMIT 1
-    `;
-    const managerId = mgrRows[0]?.managerId;
-    if (!managerId) return false;
-    const c = await this.prisma.$queryRaw<Array<{ count: bigint }>>`
-      SELECT COUNT(*) AS count
-      FROM users.user_roles ur
-      JOIN users.role_permissions rp ON rp."roleId" = ur."roleId"
-      JOIN users.permissions p ON p.id = rp."permissionId"
-      JOIN users.employees e ON e."userId" = ur."userId"
-      WHERE e.id = ${managerId} AND p.name = 'requests:ceo-approve' AND e."deletedAt" IS NULL
-    `;
-    return Number(c[0]?.count ?? 0) > 0;
-  }
-
   /**
    * إشعارُ خطوةٍ من مسار الصيانة.
    *
@@ -277,14 +259,25 @@ export class MaintenanceService {
       logisticsAt: new Date().toISOString(),
     };
 
-    // الخيار الأول: إصلاح داخلي → يُعيَّن الموظف مباشرة
-    if (dto.repairOption === RepairOption.INTERNAL) {
-      const details = { ...baseDetails, assignedAt: new Date().toISOString() };
+    // المدير التنفيذي يُقرَّر بالمبلغ وحده، لكل الخيارات (داخلي/قطع/ورشة):
+    // المبلغ ≥ حدِّ عملته ⇒ PENDING_EXECUTIVE، وإلا ⇒ PENDING_CASHBOX.
+    // ولم يعد يُتخطّى لأن مديرَ مقدِّم الطلب المباشر هو المدير التنفيذي — فلا مرحلةَ
+    // مديرٍ مباشر في الصيانة أصلاً تُغني عن موافقته (قرار 14 كانون الأول 2026).
+    const needsExecutive = MaintenanceService.overCeoThreshold(dto.amount, currency?.ceoApprovalThreshold ?? null);
+
+    if (!needsExecutive) {
+      const isInternal = dto.repairOption === RepairOption.INTERNAL;
+      const details = {
+        ...baseDetails,
+        ...(isInternal ? {} : { executiveSkipped: true, executiveSkipReason: 'BELOW_THRESHOLD' }),
+        assignedAt: new Date().toISOString(),
+      };
       await this.prisma.request.update({
         where: { id },
         data: { status: 'PENDING_CASHBOX' as any, targetEmployeeId: dto.assignedEmployeeId, details },
       });
-      await this.addHistory(id, 'LOGISTICS_INTERNAL', 'PENDING_LOGISTICS', 'PENDING_CASHBOX', userId, dto.situationDescription);
+      await this.addHistory(id, isInternal ? 'LOGISTICS_INTERNAL' : 'LOGISTICS_EXTERNAL_AUTO',
+        'PENDING_LOGISTICS', 'PENDING_CASHBOX', userId, dto.situationDescription);
     await this.notifyRole('requests:cashbox-disburse', id,
       'طلب صيانة بانتظار الصرف', `طلب صيانة ${req.requestNumber} بانتظار صرف المبلغ`,
       undefined, 'MAINTENANCE_PENDING_CASHBOX', MaintenanceService.STEP_LINK);
@@ -292,32 +285,15 @@ export class MaintenanceService {
       return this.getMaintenance(id);
     }
 
-    // الخياران 2/3: بحاجة قطع / ورشة خارجية
-    // تخطي المدير التنفيذي إذا: المبلغ دون حدِّ عملته (أو فاضي)، أو المدير المباشر هو نفسه CEO
-    const amountExceedsLimit = MaintenanceService.overCeoThreshold(dto.amount, currency?.ceoApprovalThreshold ?? null);
-    const skipExecutive = !amountExceedsLimit || await this.isManagerCeo(req.employeeId);
-
-    if (skipExecutive) {
-      const details = { ...baseDetails, executiveSkipped: true, assignedAt: new Date().toISOString() };
-      await this.prisma.request.update({
-        where: { id },
-        data: { status: 'PENDING_CASHBOX' as any, targetEmployeeId: dto.assignedEmployeeId, details },
-      });
-      await this.addHistory(id, 'LOGISTICS_EXTERNAL_AUTO', 'PENDING_LOGISTICS', 'PENDING_CASHBOX', userId, dto.situationDescription);
-    await this.notifyRole('requests:cashbox-disburse', id,
-      'طلب صيانة بانتظار الصرف', `طلب صيانة ${req.requestNumber} بانتظار صرف المبلغ`,
-      undefined, 'MAINTENANCE_PENDING_CASHBOX', MaintenanceService.STEP_LINK);
-      await this.notifyEmployee(dto.assignedEmployeeId, id, 'مهمة صيانة جديدة', 'تم تكليفك بمهمة صيانة');
-      return this.getMaintenance(id);
-    }
-
-    // المبلغ > 100$ → يذهب للمدير التنفيذي
+    // المبلغ ≥ حدِّ عملته → يذهب للمدير التنفيذي
     await this.prisma.request.update({
       where: { id },
       data: { status: 'PENDING_EXECUTIVE' as any, targetEmployeeId: dto.assignedEmployeeId, details: baseDetails },
     });
-    await this.addHistory(id, 'LOGISTICS_EXTERNAL', 'PENDING_LOGISTICS', 'PENDING_EXECUTIVE', userId, dto.situationDescription);
-    await this.notifyRole('requests:ceo-approve', id, 'طلب صيانة بانتظار التنفيذي', `طلب صيانة بمبلغ ${dto.amount}$ بانتظار موافقة المدير التنفيذي`);
+    await this.addHistory(id, dto.repairOption === RepairOption.INTERNAL ? 'LOGISTICS_INTERNAL' : 'LOGISTICS_EXTERNAL',
+      'PENDING_LOGISTICS', 'PENDING_EXECUTIVE', userId, dto.situationDescription);
+    await this.notifyRole('requests:ceo-approve', id, 'طلب صيانة بانتظار التنفيذي',
+      `طلب صيانة ${req.requestNumber} بمبلغ ${dto.amount} ${currency?.code ?? ''} بانتظار موافقة المدير التنفيذي`);
     return this.getMaintenance(id);
   }
 
@@ -394,9 +370,8 @@ export class MaintenanceService {
    * مسموحٌ قبل الصرف فقط (بانتظار المدير التنفيذي أو بانتظار الصرف). ويُحفَظ القديمُ والجديد
    * في details.amountCorrections وفي سجلّ الطلب، فلا يُمحى ما كان.
    *
-   * وإن صار المبلغُ المصحَّح بالغاً حدَّ عملته، والطلبُ كان قد تخطّى المدير التنفيذي بسبب
-   * صِغَر المبلغ (لا لأن المدير المباشر هو المدير التنفيذي)، يرجع إليه ليوافق — وإلا مرَّ
-   * مبلغٌ كبيرٌ بلا موافقته بمجرّد تصحيح.
+   * وإن صار المبلغُ المصحَّح بالغاً حدَّ عملته والطلبُ بانتظار الصرف، يرجع للمدير التنفيذي
+   * ليوافق — وإلا مرَّ مبلغٌ كبيرٌ بلا موافقته بمجرّد تصحيح.
    */
   async correctAmount(id: string, userId: string, dto: CorrectMaintenanceAmountDto) {
     const req = await this.getMaintenance(id);
@@ -407,7 +382,7 @@ export class MaintenanceService {
     }
     const currency = await this.getCurrency(dto.currencyId);
     const before = req.details as any;
-    const correction = {
+    const correction: any = {
       from: { amount: before?.amount ?? null, currency: before?.currency ?? null },
       to: { amount: dto.amount, currency: MaintenanceService.currencySnapshot(currency) },
       by: userId,
@@ -422,17 +397,29 @@ export class MaintenanceService {
       amountCorrections: [...(Array.isArray(before?.amountCorrections) ? before.amountCorrections : []), correction],
     };
 
-    // هل يلزمه المدير التنفيذي الآن؟ فقط لطلبٍ بانتظار الصرف تخطّاه ولم يوافق عليه
+    // هل يلزمه المدير التنفيذي الآن؟ بالمبلغ وحده: طلبٌ بانتظار الصرف بلغ مبلغُه المصحَّح
+    // حدَّ عملته يرجع للمدير التنفيذي دائماً، مهما كان سببُ تخطّيه سابقاً.
+    // وإن كان قد وافق من قبل، فموافقتُه على المبلغ الذي رآه: لا يُعاد إليه إلا إذا
+    // زاد المبلغ أو تغيّرت العملة — فلا تمرّ زيادةٌ بموافقةٍ أُعطيت لمبلغٍ أصغر.
     let nextStatus = req.status;
+    const approvedBefore = !!before?.executiveApprovedBy;
+    const raisedSinceApproval =
+      before?.currencyId !== currency.id || Number(dto.amount) > Number(before?.amount ?? 0);
     if (
       req.status === 'PENDING_CASHBOX' &&
-      before?.repairOption !== RepairOption.INTERNAL &&
-      !before?.executiveApprovedBy &&
       MaintenanceService.overCeoThreshold(dto.amount, currency.ceoApprovalThreshold) &&
-      !(await this.isManagerCeo(req.employeeId))
+      (!approvedBefore || raisedSinceApproval)
     ) {
       nextStatus = 'PENDING_EXECUTIVE';
       details.executiveSkipped = false;
+      delete details.executiveSkipReason;
+      if (approvedBefore) {
+        correction.previousExecutiveApproval = {
+          by: before.executiveApprovedBy, at: before.executiveApprovedAt ?? null,
+        };
+        details.executiveApprovedBy = null;
+        details.executiveApprovedAt = null;
+      }
     }
 
     await this.prisma.request.update({ where: { id }, data: { status: nextStatus as any, details } });
