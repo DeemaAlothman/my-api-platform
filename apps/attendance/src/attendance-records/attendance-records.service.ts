@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AttendanceAlertsService } from '../attendance-alerts/attendance-alerts.service';
 import { UnifiedComputationService } from '../common/services/unified-computation.service';
@@ -9,6 +9,8 @@ import { UpdateAttendanceRecordDto } from './dto/update-attendance-record.dto';
 
 @Injectable()
 export class AttendanceRecordsService {
+  private readonly logger = new Logger(AttendanceRecordsService.name);
+
   constructor(
     private prisma: PrismaService,
     private attendanceAlertsService: AttendanceAlertsService,
@@ -292,6 +294,7 @@ export class AttendanceRecordsService {
     dateFrom?: string;
     dateTo?: string;
     status?: string;
+    search?: string;
     page?: number | string;
     limit?: number | string;
   }) {
@@ -311,12 +314,40 @@ export class AttendanceRecordsService {
     return this.findAll({ ...filters, employeeIds: subordinateIds });
   }
 
+  /**
+   * معرِّفاتُ الموظفين الذين يطابق أحدُ أسمائهم أو رقمُهم الوظيفي نصَّ البحث — بنفس منطق
+   * تنبيهات الحضور. `within` يحصر البحث (مرؤوسو المدير، أو موظفٌ محدّد) فلا يتّسع
+   * البحثُ أبداً لما هو خارج النطاق المسموح.
+   *
+   * الأسماء في `users` والسجلات في `attendance`، فتُجلَب المعرِّفات أولاً ثم تُفلتَر بها
+   * السجلات — فتقع الفلترة قبل التقسيم لصفحات ويصدق العدّ الكلي.
+   */
+  private async searchEmployeeIds(term: string, within?: string[]): Promise<string[]> {
+    const q = `%${term.trim()}%`;
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id FROM users.employees
+       WHERE "deletedAt" IS NULL
+         AND ($2::text[] IS NULL OR id = ANY($2::text[]))
+         AND ("firstNameAr" ILIKE $1 OR "lastNameAr" ILIKE $1
+           OR "firstNameEn" ILIKE $1 OR "lastNameEn" ILIKE $1
+           OR "employeeNumber" ILIKE $1
+           OR TRIM(COALESCE("firstNameAr",'') || ' ' || COALESCE("lastNameAr",'')) ILIKE $1
+           OR TRIM(COALESCE("firstNameEn",'') || ' ' || COALESCE("lastNameEn",'')) ILIKE $1)`,
+      q, within ?? null,
+    ).catch((e) => {
+      this.logger.error(`بحث أسماء الموظفين فشل: ${(e as any)?.message ?? e}`);
+      return [] as Array<{ id: string }>;
+    });
+    return rows.map((r) => r.id);
+  }
+
   async findAll(filters?: {
     employeeId?: string;
     employeeIds?: string[];
     dateFrom?: string;
     dateTo?: string;
     status?: string;
+    search?: string;
     page?: number | string;
     limit?: number | string;
   }) {
@@ -324,6 +355,16 @@ export class AttendanceRecordsService {
 
     if (filters?.employeeId) where.employeeId = filters.employeeId;
     else if (filters?.employeeIds) where.employeeId = { in: filters.employeeIds };
+
+    // البحث يُضيِّق النطاق المسموح ولا يوسّعه: داخل الموظف المحدّد أو المرؤوسين إن وُجدوا
+    if (filters?.search?.trim()) {
+      const within = filters.employeeId ? [filters.employeeId] : filters.employeeIds;
+      const matched = await this.searchEmployeeIds(filters.search, within);
+      const page = Math.max(1, Number(filters?.page) || 1);
+      const limit = Math.min(100, Math.max(1, Number(filters?.limit) || 10));
+      if (!matched.length) return { items: [], page, limit, total: 0, totalPages: 1 };
+      where.employeeId = { in: matched };
+    }
     if (filters?.status) where.status = filters.status;
     if (filters?.dateFrom || filters?.dateTo) {
       where.date = {};

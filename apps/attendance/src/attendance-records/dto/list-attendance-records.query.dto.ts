@@ -30,4 +30,13 @@ export class ListAttendanceRecordsQueryDto {
   @IsOptional()
   @IsString()
   status?: string;
+
+  /**
+   * بحث بـOR وبلا حساسية أحرف: الاسم الأول والأخير بالعربي والإنكليزي، والاسم الكامل،
+   * والرقم الوظيفي — بنفس منطق GET /attendance-alerts/my-team. كان يُرَدّ بـ400 لأنه
+   * غير معرَّف هنا والواجهة تُرسله.
+   */
+  @IsOptional()
+  @IsString()
+  search?: string;
 }
