@@ -2151,6 +2151,30 @@ export class DailyClosureService implements OnModuleInit {
         const stampSet = new Set(withStamps.map(r => r.employeeId));
         const leaveSet = new Set(withLeave.map(r => r.employeeId));
 
+        // المعفيّون من الحضور (غير مرتبطين بالراتب): حلقة الغياب تتخطّاهم، وهذه لم تكن
+        // تفعل — فكانوا يأخذون كل يوم دوام تنبيهاً وإشعاراً يطالبهم بتبرير لا معنى له
+        // (102 تنبيه على 5 موظفين خلال شهر ونصف). ولا تظهر لهم بشاشة التنبيهات، فكان
+        // الخلل صامتاً.
+        //
+        // ويوم سُجِّل غياباً لا تُضاف عليه «بصمة مفقودة»: تنبيه الغياب يغطّيه، فكان
+        // الموظف يأخذ تنبيهين بنفس الثانية ويُطالَب بتبريرين عن يوم واحد. وهذا يشمل
+        // من كُتم تنبيه غيابه عمداً (إجازة سنوية وافق عليها مديره بانتظار الموارد
+        // البشرية) — لا يُلاحَق بالتنبيه الآخر بدلاً منه.
+        const [exemptRows, absentRows] = await Promise.all([
+          this.prisma.$queryRawUnsafe(
+            `SELECT "employeeId" FROM attendance.employee_attendance_configs
+             WHERE "employeeId" = ANY($1::text[]) AND "salaryLinked" = false`,
+            empIds,
+          ) as Promise<Array<{ employeeId: string }>>,
+          this.prisma.$queryRawUnsafe(
+            `SELECT "employeeId" FROM attendance.attendance_records
+             WHERE "employeeId" = ANY($1::text[]) AND date = $2::date AND status = 'ABSENT'`,
+            empIds, dateStr,
+          ) as Promise<Array<{ employeeId: string }>>,
+        ]);
+        const exemptSet = new Set(exemptRows.map(r => r.employeeId));
+        const absentSet = new Set(absentRows.map(r => r.employeeId));
+
         // العمل عن بُعد والمهمة يومان عمل بلا بصمة — تنبيه «لا بصمة ولا إجازة» عليهما كاذب،
         // ويطالب الموظف بتبرير يوم موافَق عليه أصلاً. (ظهر على علا راشد في 3 أيام عمل عن بُعد.)
         const [remoteRows, missionRows] = await Promise.all([
@@ -2182,6 +2206,7 @@ export class DailyClosureService implements OnModuleInit {
 
         for (const emp of empIds) {
           if (!stampSet.has(emp) && !leaveSet.has(emp) && !excusedSet.has(emp)) {
+            if (exemptSet.has(emp) || absentSet.has(emp)) continue;
             if (this.isEmployeeDeviceOffline(emp, employeeDeviceMap, offlineDeviceIds)) continue;
             await this.prisma.$queryRawUnsafe(
               `INSERT INTO attendance.attendance_alerts
