@@ -60,6 +60,26 @@ export class LogisticsDecisionDto {
   @IsNumber()
   @Min(0)
   amount?: number; // المبلغ المدفوع (للقطع أو الورشة الخارجية)
+
+  // عملة المبلغ — من عملات الصندوق (cashbox.currencies). إجبارية متى أُرسل مبلغٌ أكبر من صفر.
+  @IsOptional()
+  @IsString()
+  currencyId?: string;
+}
+
+// تصحيح مبلغ طلب الصيانة وعملته قبل الصرف — للطلبات القديمة التي بلا عملة، أو لمبلغ كُتب خطأً
+export class CorrectMaintenanceAmountDto {
+  @IsNumber()
+  @Min(0)
+  amount: number;
+
+  @IsNotEmpty()
+  @IsString()
+  currencyId: string;
+
+  @IsOptional()
+  @IsString()
+  notes?: string;
 }
 
 export class MaintenanceDecisionDto {

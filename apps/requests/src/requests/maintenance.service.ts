@@ -1,7 +1,10 @@
 import { Injectable, BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ApprovalResolverService } from './approval-resolver.service';
-import { CreateMaintenanceDto, LogisticsDecisionDto, RepairOption } from './dto/maintenance.dto';
+import { CreateMaintenanceDto, LogisticsDecisionDto, RepairOption, CorrectMaintenanceAmountDto } from './dto/maintenance.dto';
+
+/** عملةٌ من عملات الصندوق، كما تُحفَظ في details.currency */
+type MaintenanceCurrency = { id: string; code: string; name: string };
 
 /**
  * طلب الصيانة — مسار معزول تماماً عن باقي أنواع الطلبات.
@@ -30,7 +33,47 @@ export class MaintenanceService {
       where: { id, type: 'MAINTENANCE' as any, deletedAt: null },
     });
     if (!req) throw new NotFoundException({ code: 'RESOURCE_NOT_FOUND', message: 'Maintenance request not found', details: [] });
-    return req;
+    return MaintenanceService.withCurrency(req);
+  }
+
+  /**
+   * details.currency دائماً موجودٌ بالرد: العملةُ أو null. الطلباتُ التي سبقت حقلَ العملة
+   * لا تُعدَّل في القاعدة، وتُرجَع بـ null حتى تُصحَّح.
+   */
+  private static withCurrency<T extends { details?: any }>(req: T): T {
+    const details = (req.details ?? {}) as any;
+    if (details.currency !== undefined) return req;
+    return { ...req, details: { ...details, currency: null } };
+  }
+
+  // ── العملة ─────────────────────────────────────────────────────────────────
+
+  /** عملةٌ من عملات الصندوق، مع حدِّ موافقة المدير التنفيذي عليها */
+  private async getCurrency(currencyId: string): Promise<MaintenanceCurrency & { ceoApprovalThreshold: number | null }> {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string; code: string; name: string; threshold: string | null }>>(
+      `SELECT id, code, name, "ceoApprovalThreshold"::text AS threshold FROM cashbox.currencies WHERE id = $1 LIMIT 1`,
+      currencyId,
+    );
+    const c = rows[0];
+    if (!c) {
+      throw new BadRequestException({
+        code: 'CURRENCY_NOT_FOUND', message: 'العملة غير موجودة في عملات الصندوق', details: [{ field: 'currencyId' }],
+      });
+    }
+    return { id: c.id, code: c.code, name: c.name, ceoApprovalThreshold: c.threshold === null ? null : Number(c.threshold) };
+  }
+
+  /**
+   * هل يحتاج المبلغُ موافقةَ المدير التنفيذي؟ بقاعدة الصندوق نفسها: المبلغ ≥ حدِّ عملته
+   * (ceoApprovalThreshold)، ولا حدَّ = لا موافقة. كان الحدُّ 100 ثابتة بلا عملة، فكانت
+   * 100 ليرة تُعامَل كـ100 دولار.
+   */
+  private static overCeoThreshold(amount: number | null | undefined, threshold: number | null): boolean {
+    return amount !== null && amount !== undefined && amount > 0 && threshold !== null && amount >= threshold;
+  }
+
+  private static currencySnapshot(c: MaintenanceCurrency): MaintenanceCurrency {
+    return { id: c.id, code: c.code, name: c.name };
   }
 
   private async generateNumber(): Promise<string> {
@@ -214,11 +257,22 @@ export class MaintenanceService {
       throw new BadRequestException({ code: 'RESOURCE_NOT_FOUND', message: 'الموظف المعيَّن غير موجود', details: [{ field: 'assignedEmployeeId' }] });
     }
 
+    // العملةُ إجباريةٌ مع أيِّ مبلغٍ أكبر من صفر — مبلغٌ بلا عملة لا يُصرَف ولا يُقارَن بحد
+    const hasAmount = dto.amount !== undefined && dto.amount !== null && dto.amount > 0;
+    if (hasAmount && !dto.currencyId) {
+      throw new BadRequestException({
+        code: 'CURRENCY_REQUIRED', message: 'حدّد عملة المبلغ', details: [{ field: 'currencyId' }],
+      });
+    }
+    const currency = dto.currencyId ? await this.getCurrency(dto.currencyId) : null;
+
     const baseDetails = {
       ...(req.details as any),
       situationDescription: dto.situationDescription ?? null,
       repairOption: dto.repairOption,
       amount: dto.amount ?? null,
+      currencyId: currency?.id ?? null,
+      currency: currency ? MaintenanceService.currencySnapshot(currency) : null,
       logisticsBy: userId,
       logisticsAt: new Date().toISOString(),
     };
@@ -239,8 +293,8 @@ export class MaintenanceService {
     }
 
     // الخياران 2/3: بحاجة قطع / ورشة خارجية
-    // تخطي المدير التنفيذي إذا: المبلغ ≤ 100$ أو فاضي، أو المدير المباشر هو نفسه CEO
-    const amountExceedsLimit = (dto.amount ?? 0) > 100;
+    // تخطي المدير التنفيذي إذا: المبلغ دون حدِّ عملته (أو فاضي)، أو المدير المباشر هو نفسه CEO
+    const amountExceedsLimit = MaintenanceService.overCeoThreshold(dto.amount, currency?.ceoApprovalThreshold ?? null);
     const skipExecutive = !amountExceedsLimit || await this.isManagerCeo(req.employeeId);
 
     if (skipExecutive) {
@@ -309,6 +363,15 @@ export class MaintenanceService {
         code: 'VALIDATION_ERROR', message: 'الطلب ليس بانتظار الصرف', details: [],
       });
     }
+    // مبلغٌ بلا عملة لا يُصرَف — الطلباتُ التي سبقت حقلَ العملة تُصحَّح أولاً (POST :id/amount)
+    const d = req.details as any;
+    if (d?.amount && Number(d.amount) > 0 && !d?.currencyId) {
+      throw new BadRequestException({
+        code: 'CURRENCY_REQUIRED',
+        message: 'مبلغ الطلب بلا عملة — صحّحوا المبلغ والعملة قبل الصرف',
+        details: [{ field: 'currencyId' }],
+      });
+    }
     const details = {
       ...(req.details as any),
       disbursedBy: userId,
@@ -322,6 +385,64 @@ export class MaintenanceService {
     await this.notifyRole('requests:lo-approve', id,
       'صُرف مبلغ طلب صيانة', `صُرف مبلغ طلب الصيانة ${req.requestNumber} — أكّد استلامه`,
       undefined, 'MAINTENANCE_PENDING_RECEIPT', MaintenanceService.STEP_LINK);
+    return this.getMaintenance(id);
+  }
+
+  /**
+   * تصحيحُ مبلغ الطلب وعملته قبل الصرف — للطلبات التي سبقت حقلَ العملة، أو لمبلغٍ كُتب خطأً.
+   *
+   * مسموحٌ قبل الصرف فقط (بانتظار المدير التنفيذي أو بانتظار الصرف). ويُحفَظ القديمُ والجديد
+   * في details.amountCorrections وفي سجلّ الطلب، فلا يُمحى ما كان.
+   *
+   * وإن صار المبلغُ المصحَّح بالغاً حدَّ عملته، والطلبُ كان قد تخطّى المدير التنفيذي بسبب
+   * صِغَر المبلغ (لا لأن المدير المباشر هو المدير التنفيذي)، يرجع إليه ليوافق — وإلا مرَّ
+   * مبلغٌ كبيرٌ بلا موافقته بمجرّد تصحيح.
+   */
+  async correctAmount(id: string, userId: string, dto: CorrectMaintenanceAmountDto) {
+    const req = await this.getMaintenance(id);
+    if (!['PENDING_EXECUTIVE', 'PENDING_CASHBOX'].includes(req.status)) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR', message: 'تصحيح المبلغ مسموح قبل الصرف فقط', details: [],
+      });
+    }
+    const currency = await this.getCurrency(dto.currencyId);
+    const before = req.details as any;
+    const correction = {
+      from: { amount: before?.amount ?? null, currency: before?.currency ?? null },
+      to: { amount: dto.amount, currency: MaintenanceService.currencySnapshot(currency) },
+      by: userId,
+      at: new Date().toISOString(),
+      ...(dto.notes ? { notes: dto.notes } : {}),
+    };
+    const details: any = {
+      ...before,
+      amount: dto.amount,
+      currencyId: currency.id,
+      currency: MaintenanceService.currencySnapshot(currency),
+      amountCorrections: [...(Array.isArray(before?.amountCorrections) ? before.amountCorrections : []), correction],
+    };
+
+    // هل يلزمه المدير التنفيذي الآن؟ فقط لطلبٍ بانتظار الصرف تخطّاه ولم يوافق عليه
+    let nextStatus = req.status;
+    if (
+      req.status === 'PENDING_CASHBOX' &&
+      before?.repairOption !== RepairOption.INTERNAL &&
+      !before?.executiveApprovedBy &&
+      MaintenanceService.overCeoThreshold(dto.amount, currency.ceoApprovalThreshold) &&
+      !(await this.isManagerCeo(req.employeeId))
+    ) {
+      nextStatus = 'PENDING_EXECUTIVE';
+      details.executiveSkipped = false;
+    }
+
+    await this.prisma.request.update({ where: { id }, data: { status: nextStatus as any, details } });
+    const note = `تصحيح المبلغ: ${before?.amount ?? '—'} ${before?.currency?.code ?? 'بلا عملة'} ← ${dto.amount} ${currency.code}` +
+      (dto.notes ? ` — ${dto.notes}` : '');
+    await this.addHistory(id, 'AMOUNT_CORRECTED', req.status, nextStatus, userId, note);
+    if (nextStatus === 'PENDING_EXECUTIVE') {
+      await this.notifyRole('requests:ceo-approve', id, 'طلب صيانة بانتظار التنفيذي',
+        `طلب صيانة ${req.requestNumber} بمبلغ ${dto.amount} ${currency.code} بانتظار موافقة المدير التنفيذي`);
+    }
     return this.getMaintenance(id);
   }
 
@@ -457,10 +578,11 @@ export class MaintenanceService {
   // مهام الصيانة المعيَّنة على الموظف الحالي
   async myTasks(userId: string) {
     const employeeId = await this.empId(userId);
-    return this.prisma.request.findMany({
+    const items = await this.prisma.request.findMany({
       where: { type: 'MAINTENANCE' as any, targetEmployeeId: employeeId, deletedAt: null },
       orderBy: { createdAt: 'desc' },
     });
+    return items.map((i) => MaintenanceService.withCurrency(i));
   }
 
   // سجل الصيانة — كل طلبات الصيانة بكل حالاتها، متاح لكل الأشخاص التابعين للقسم اللوجستي
@@ -475,7 +597,7 @@ export class MaintenanceService {
       ...items.map(i => i.employeeId),
       ...items.map(i => i.targetEmployeeId).filter((id): id is string => !!id),
     ])];
-    if (employeeIds.length === 0) return items;
+    if (employeeIds.length === 0) return items.map((i) => MaintenanceService.withCurrency(i));
 
     const placeholders = employeeIds.map((_, i) => `$${i + 1}`).join(', ');
     const employees = await this.prisma.$queryRawUnsafe<Array<{ id: string; firstNameAr: string; lastNameAr: string }>>(
@@ -485,7 +607,7 @@ export class MaintenanceService {
     const nameMap = new Map(employees.map(e => [e.id, `${e.firstNameAr} ${e.lastNameAr}`]));
 
     return items.map(i => ({
-      ...i,
+      ...MaintenanceService.withCurrency(i),
       submittedByName: nameMap.get(i.employeeId) ?? '',
       assignedToName: i.targetEmployeeId ? (nameMap.get(i.targetEmployeeId) ?? '') : null,
     }));

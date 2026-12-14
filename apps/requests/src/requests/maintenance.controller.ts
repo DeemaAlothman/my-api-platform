@@ -4,7 +4,7 @@ import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard } from '@shared';
 import { Permission } from '@shared';
 import { User } from '@shared/auth';
-import { CreateMaintenanceDto, LogisticsDecisionDto, MaintenanceDecisionDto, MaintenanceCostsDto, MaintenanceCloseDto } from './dto/maintenance.dto';
+import { CreateMaintenanceDto, LogisticsDecisionDto, MaintenanceDecisionDto, MaintenanceCostsDto, MaintenanceCloseDto, CorrectMaintenanceAmountDto } from './dto/maintenance.dto';
 
 @Controller('requests/maintenance')
 export class MaintenanceController {
@@ -70,9 +70,18 @@ export class MaintenanceController {
     return this.maintenance.executiveApprove(id, user.userId, false, dto?.notes);
   }
 
+  // اللوجستي: تصحيح مبلغ الطلب وعملته قبل الصرف (للطلبات القديمة بلا عملة، أو لمبلغ خاطئ)
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @Permission('requests:lo-approve')
+  @Post(':id/amount')
+  correctAmount(@User() user: any, @Param('id') id: string, @Body() dto: CorrectMaintenanceAmountDto) {
+    return this.maintenance.correctAmount(id, user.userId, dto);
+  }
+
   // ── مسار الصرف والإنجاز ────────────────────────────────────────
 
   // أمين الصندوق الرئيسي: صرف المبلغ
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
   @Permission('requests:cashbox-disburse')
   @Post(':id/cashbox-disburse')
   cashboxDisburse(@User() user: any, @Param('id') id: string, @Body() dto?: MaintenanceDecisionDto) {
@@ -80,6 +89,7 @@ export class MaintenanceController {
   }
 
   // اللوجستي: تأكيد استلام المبلغ ← قيد التنفيذ
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
   @Permission('requests:lo-approve')
   @Post(':id/confirm-receipt')
   confirmReceipt(@User() user: any, @Param('id') id: string) {
@@ -87,6 +97,7 @@ export class MaintenanceController {
   }
 
   // اللوجستي: الكلفة الحقيقية وكلفة الإنجاز ← منجز
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
   @Permission('requests:lo-approve')
   @Post(':id/costs')
   setCosts(@User() user: any, @Param('id') id: string, @Body() dto: MaintenanceCostsDto) {
@@ -94,6 +105,7 @@ export class MaintenanceController {
   }
 
   // أمين الصندوق: رفع المرفق النهائي ← مكتملة
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
   @Permission('requests:cashbox-disburse')
   @Post(':id/cashbox-complete')
   cashboxComplete(@User() user: any, @Param('id') id: string, @Body() dto: MaintenanceCloseDto) {
