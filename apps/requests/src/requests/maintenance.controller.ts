@@ -24,9 +24,10 @@ export class MaintenanceController {
     return this.maintenance.myTasks(user.userId);
   }
 
-  // سجل الصيانة — كل الطلبات بكل حالاتها، لأي حدا عنده صلاحية اللوجستي
+  // سجل الصيانة — كل الطلبات بكل حالاتها، للوجستي أو لأمين الصندوق (تكفي إحداهما).
+  // قراءةٌ فقط: كلُّ إجراءٍ أدناه يبقى بصلاحيته وحدَها.
   @UseGuards(JwtAuthGuard, PermissionsGuard)
-  @Permission('requests:lo-approve')
+  @Permission('requests:lo-approve', 'requests:cashbox-disburse')
   @Get('log')
   maintenanceLog() {
     return this.maintenance.maintenanceLog();
