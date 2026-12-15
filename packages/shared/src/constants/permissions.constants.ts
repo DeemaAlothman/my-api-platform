@@ -460,6 +460,14 @@ export const PERMISSIONS = {
     COUNTS_READ:   'cashbox.counts.read',   // عرض الجرد
     COUNTS_CREATE: 'cashbox.counts.create', // تسجيل جرد جديد
   },
+  QUALITY: {
+    ROUNDS_READ:         'quality.rounds.read',         // عرض الجولات ومرفقاتها
+    ROUNDS_CREATE:       'quality.rounds.create',       // تسجيل جولة وإرفاق ملف بها
+    OBSERVATIONS_READ:   'quality.observations.read',   // عرض سجل الملاحظات والمتابعات
+    OBSERVATIONS_MANAGE: 'quality.observations.manage', // إضافة/تعديل ملاحظة، متابعة، إغلاق، إعادة فتح
+    FILE_AUDITS_READ:    'quality.file_audits.read',    // عرض سجل تدقيق الملفات
+    FILE_AUDITS_MANAGE:  'quality.file_audits.manage',  // وضع حالة أو ملاحظة على ملف
+  },
   WHATSAPP: {
     MANAGE: 'whatsapp.manage', // عرض حالة الاتصال/QR وتسجيل الخروج — super_admin فقط حالياً
   },

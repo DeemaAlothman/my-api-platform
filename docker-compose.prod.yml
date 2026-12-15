@@ -454,6 +454,25 @@ services:
     networks:
       - app-network
 
+  quality:
+    build:
+      context: .
+      dockerfile: apps/quality/Dockerfile
+    container_name: myapiplatform-quality
+    restart: always
+    environment:
+      # سقف اتصالات صغير: القاعدة مشتركة وسقفها الكلي 300
+      DATABASE_URL: postgresql://${DB_USER:-postgres}:${DB_PASSWORD:-changeme_in_production}@postgres:5432/${DB_NAME:-platform}?schema=quality&connection_limit=5
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-change_this_secret_in_production}
+      NODE_ENV: production
+    volumes:
+      - /var/data/quality_uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - app-network
+
   gateway:
     build:
       context: .
@@ -483,6 +502,7 @@ services:
       CASHBOX_SERVICE_URL: http://cashbox:4020
       STAR_OF_MONTH_SERVICE_URL: http://star-of-month:4021
       WHATSAPP_SERVICE_URL: http://whatsapp:4022
+      QUALITY_SERVICE_URL: http://quality:4023
       NODE_ENV: production
       PORT: 8000
       ALLOWED_ORIGINS: http://localhost:3000,http://217.76.53.136:3012,http://159.198.37.52:3012,http://159.198.37.52:3000

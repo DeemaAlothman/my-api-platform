@@ -126,6 +126,11 @@ export class ProxyService {
       url: process.env.WHATSAPP_SERVICE_URL || 'http://localhost:4022',
       prefix: '/whatsapp',
     });
+
+    this.services.set('quality', {
+      url: process.env.QUALITY_SERVICE_URL || 'http://localhost:4023',
+      prefix: '/quality',
+    });
   }
 
   async forward(req: Request, res: Response, serviceName: string) {

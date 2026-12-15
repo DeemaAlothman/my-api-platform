@@ -1009,3 +1009,18 @@ export class WhatsappProxyController {
     await this.proxy.forward(req, res, 'whatsapp');
   }
 }
+
+@Controller('quality')
+export class QualityProxyController {
+  constructor(private readonly proxy: ProxyService) {}
+
+  @All('*path')
+  async forwardWithPath(@Req() req: Request, @Res() res: Response): Promise<void> {
+    await this.proxy.forward(req, res, 'quality');
+  }
+
+  @All()
+  async forward(@Req() req: Request, @Res() res: Response): Promise<void> {
+    await this.proxy.forward(req, res, 'quality');
+  }
+}

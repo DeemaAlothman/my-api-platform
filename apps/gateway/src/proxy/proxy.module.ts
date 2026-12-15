@@ -69,6 +69,7 @@ import {
   CashboxProxyController,
   StarOfMonthProxyController,
   WhatsappProxyController,
+  QualityProxyController,
 } from './proxy.controller';
 
 @Module({
@@ -141,6 +142,7 @@ import {
     CashboxProxyController,
     StarOfMonthProxyController,
     WhatsappProxyController,
+    QualityProxyController,
   ],
   providers: [ProxyService],
 })

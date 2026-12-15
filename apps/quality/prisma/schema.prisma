@@ -1,0 +1,237 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schemas  = ["quality"]
+}
+
+enum RoundType {
+  MORNING
+  EVENING
+  SPECIALIZED
+
+  @@schema("quality")
+}
+
+enum ItemInput {
+  ANSWER
+  EMPLOYEES
+
+  @@schema("quality")
+}
+
+enum AnswerValue {
+  COMPLIANT
+  NON_COMPLIANT
+  NEEDS_IMPROVEMENT
+
+  @@schema("quality")
+}
+
+enum ObservationSource {
+  FIELD
+  FILE_AUDIT
+
+  @@schema("quality")
+}
+
+enum ObservationStatus {
+  IN_FOLLOW_UP
+  CLOSED
+
+  @@schema("quality")
+}
+
+enum FollowUpKind {
+  NOTE
+  CLOSED
+  REOPENED
+
+  @@schema("quality")
+}
+
+enum AuditDepartment {
+  PODIATRY
+  PROSTHETICS
+  PHYSIO
+  ORTHOTICS
+
+  @@schema("quality")
+}
+
+enum FileAuditStatus {
+  NOTE
+  COMPLETED
+  INCOMPLETE
+
+  @@schema("quality")
+}
+
+// الأقسام بجدول لا بـ enum: تُضاف أقسام من الواجهة بلا migration.
+// وليست جدول أقسام الموظفين لأن المطبخ والحديقة أماكن لا أقسام إدارية.
+model Section {
+  code         String          @id
+  nameAr       String          @unique
+  position     Int             @default(100)
+  isActive     Boolean         @default(true)
+  items        ChecklistItem[]
+  rounds       Round[]
+  observations Observation[]
+
+  @@map("sections")
+  @@schema("quality")
+}
+
+model ChecklistItem {
+  code      String     @id
+  roundType RoundType
+  // للجولة التخصصية فقط
+  sectionCode String?
+  section     Section?  @relation(fields: [sectionCode], references: [code])
+  text        String
+  inputType   ItemInput @default(ANSWER)
+  options     AnswerValue[]
+  // البند يظهر فقط إذا كان جواب showWhenItem ضمن showWhenAnswers
+  showWhenItem    String?
+  showWhenAnswers AnswerValue[]
+  position        Int
+  isActive        Boolean       @default(true)
+
+  @@index([roundType, sectionCode])
+  @@map("checklist_items")
+  @@schema("quality")
+}
+
+model Round {
+  id            String            @id @default(uuid())
+  number        String            @unique
+  type          RoundType
+  sectionCode   String?
+  section       Section?          @relation(fields: [sectionCode], references: [code])
+  note          String?
+  createdBy     String
+  createdByName String?
+  createdAt     DateTime          @default(now())
+  answers       RoundAnswer[]
+  attachments   RoundAttachment[]
+  observations  Observation[]
+
+  @@index([createdAt])
+  @@index([type])
+  @@map("rounds")
+  @@schema("quality")
+}
+
+model RoundAnswer {
+  id       String       @id @default(uuid())
+  roundId  String
+  round    Round        @relation(fields: [roundId], references: [id])
+  itemCode String
+  // نسخة من نص البند وقت الجولة: تعديل البند لاحقاً لا يغيّر الجولات القديمة
+  itemText String
+  position Int
+  answer   AnswerValue?
+  // [{ id, name }] لبند «الأشخاص غير الملتزمين»
+  employees Json?
+
+  @@unique([roundId, itemCode])
+  @@map("round_answers")
+  @@schema("quality")
+}
+
+model RoundAttachment {
+  id         String   @id @default(uuid())
+  roundId    String
+  round      Round    @relation(fields: [roundId], references: [id])
+  fileName   String
+  storedName String
+  mimeType   String
+  size       Int
+  uploadedBy String
+  createdAt  DateTime @default(now())
+
+  @@index([roundId])
+  @@map("round_attachments")
+  @@schema("quality")
+}
+
+model Observation {
+  id          String            @id @default(uuid())
+  number      String            @unique
+  source      ObservationSource
+  sectionCode String
+  section     Section           @relation(fields: [sectionCode], references: [code])
+  description String
+  // اختيار اسم فقط: لا إشعار ولا صلاحية للموظف
+  responsibleEmployeeId String?
+  responsibleName       String?
+  status                ObservationStatus @default(IN_FOLLOW_UP)
+  closedAt              DateTime?
+  closedBy              String?
+  closedByName          String?
+
+  roundId     String?
+  round       Round?     @relation(fields: [roundId], references: [id])
+  fileAuditId String?
+  fileAudit   FileAudit? @relation(fields: [fileAuditId], references: [id])
+
+  createdBy     String
+  createdByName String?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+  followUps     ObservationFollowUp[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([roundId])
+  @@index([fileAuditId])
+  @@map("observations")
+  @@schema("quality")
+}
+
+model ObservationFollowUp {
+  id            String       @id @default(uuid())
+  observationId String
+  observation   Observation  @relation(fields: [observationId], references: [id])
+  kind          FollowUpKind @default(NOTE)
+  note          String?
+  createdBy     String
+  createdByName String?
+  createdAt     DateTime     @default(now())
+
+  @@index([observationId, createdAt])
+  @@map("observation_follow_ups")
+  @@schema("quality")
+}
+
+// قرار الجودة على الملف فقط. الملف نفسه يبقى في خدمة قسمه ولا يُكتب عليه شيء.
+model FileAudit {
+  id             String          @id @default(uuid())
+  department     AuditDepartment
+  fileId         String
+  fileNumber     String?
+  patientName    String?
+  status         FileAuditStatus
+  note           String?
+  reviewedBy     String
+  reviewedByName String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  observations   Observation[]
+
+  @@unique([department, fileId])
+  @@map("file_audits")
+  @@schema("quality")
+}
+
+// عدّاد ذرّي: رقمان متزامنان لا يتكرران
+model Counter {
+  key  String @id
+  last Int
+
+  @@map("counters")
+  @@schema("quality")
+}
