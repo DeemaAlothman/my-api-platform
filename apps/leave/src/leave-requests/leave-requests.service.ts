@@ -293,6 +293,27 @@ export class LeaveRequestsService {
     });
   }
 
+  /**
+   * إعادةُ ساعات الإجازة الساعية إلى الرصيد عند إلغائها أو رفضها.
+   *
+   * `updateLeaveBalance` تُعيد الأيام وحدَها، فكانت الساعاتُ تبقى محجوزةً بعد كل
+   * إلغاءٍ أو رفض. والمعلَّقُ يُعاد من `pendingHours`، والمعتمَدُ من `usedHours`.
+   */
+  private async releaseHourlyHours(request: any, year: number, tx: any): Promise<void> {
+    const hours = Number(request.durationHours ?? 0);
+    if (!request.isHourlyLeave || hours <= 0) return;
+    const wasApproved = request.status === 'APPROVED';
+    await tx.$executeRaw`
+      UPDATE leaves.leave_balances
+      SET "pendingHours" = GREATEST(0, "pendingHours" - ${wasApproved ? 0 : hours}::float),
+          "usedHours"    = GREATEST(0, "usedHours" - ${wasApproved ? hours : 0}::float),
+          "updatedAt"    = NOW()
+      WHERE "employeeId" = ${request.employeeId}
+        AND "leaveTypeId" = ${request.leaveTypeId}
+        AND year = ${year}::int
+    `;
+  }
+
   // === إجازة ساعية ===
 
   async createHourlyLeave(dto: CreateHourlyLeaveDto, employeeId: string) {
@@ -898,6 +919,7 @@ export class LeaveRequestsService {
       });
       // تحرير الأيام المحجوزة (pendingDays) بما إنها ما وصلت حتى لمرحلة اعتماد المدير
       await this.updateLeaveBalance(request.employeeId, request.leaveTypeId, year, 0, -request.totalDays, tx, (request as any).leaveType?.isUnlimited);
+      await this.releaseHourlyHours(request, year, tx);
     });
 
     await this.addHistory(id, 'SUBSTITUTE_REJECTED', 'PENDING_SUBSTITUTE', 'REJECTED', substituteEmployeeId, notes);
@@ -1135,6 +1157,7 @@ export class LeaveRequestsService {
         include: { leaveType: true },
       });
       await this.updateLeaveBalance(request.employeeId, request.leaveTypeId, year, 0, -request.totalDays, tx, (request as any).leaveType?.isUnlimited);
+      await this.releaseHourlyHours(request, year, tx);
       return result;
     });
 
@@ -1253,6 +1276,7 @@ export class LeaveRequestsService {
         include: { leaveType: true },
       });
       await this.updateLeaveBalance(request.employeeId, request.leaveTypeId, year, 0, -request.totalDays, tx, (request as any).leaveType?.isUnlimited);
+      await this.releaseHourlyHours(request, year, tx);
       return result;
     });
 
@@ -1511,6 +1535,9 @@ export class LeaveRequestsService {
       } else if (oldStatus === 'PENDING_MANAGER' || oldStatus === 'PENDING_HR' || oldStatus === 'PENDING_SUBSTITUTE') {
         await this.updateLeaveBalance(request.employeeId, request.leaveTypeId, year, 0, -request.totalDays, tx, cancelIsUnlimited);
       }
+      if (oldStatus !== 'DRAFT' && oldStatus !== 'REJECTED') {
+        await this.releaseHourlyHours(request, year, tx);
+      }
       return result;
     });
 
@@ -1715,14 +1742,13 @@ export class LeaveRequestsService {
       if (!balance) return;
 
       const durationHours: number = request.durationHours ?? 0;
-      const equivalentDays: number = request.equivalentDays ?? request.totalDays ?? 0;
 
+      // الساعاتُ وحدَها: الأيامُ نقلتها `updateLeaveBalance` من المحجوز إلى المستعمل
+      // في معاملة الاعتماد نفسِها، وكانت تُنقَل هنا ثانيةً فيتضاعف المستعمل.
       await (this.prisma.leaveBalance as any).update({
         where: { id: balance.id },
         data: {
-          usedDays:     { increment: equivalentDays },
           usedHours:    { increment: durationHours },
-          pendingDays:  { decrement: equivalentDays },
           pendingHours: { decrement: durationHours },
         },
       });
