@@ -170,6 +170,22 @@ export class LeaveRequestsService {
     }
   }
 
+  private async assertNotSettledByJustification(
+    request: { employeeId: string; startDate: Date; endDate: Date },
+  ): Promise<void> {
+    const settledDays = await this.findDaysSettledByJustification(
+      request.employeeId, request.startDate, request.endDate,
+    );
+    if (settledDays.length === 0) return;
+    throw new BadRequestException({
+      code: 'DAY_ALREADY_SETTLED_BY_JUSTIFICATION',
+      message:
+        `لا يمكن اعتماد الإجازة: عولج ${settledDays.join('، ')} بتبرير عليه خصم. ` +
+        'يُلغى خصم التبرير أولاً أو يُرفض طلب الإجازة',
+      details: { settledDays },
+    });
+  }
+
   private async resolveAnomalyAlertsForLeave(employeeId: string, startDate: Date, endDate: Date): Promise<void> {
     try {
       // 1) حل التنبيهات
@@ -1022,6 +1038,10 @@ export class LeaveRequestsService {
     // managerId هنا فعليا userId — نتحقق أنه المدير المباشر للموظف
     await this.assertIsEmployeeManager(managerId, request.employeeId);
 
+    // الفحصُ نفسُه عند الموارد البشرية — وهنا لأن المديرَ إن كان هو HR اعتُمد الطلبُ
+    // من هذه الخطوة مباشرةً فلا يمرّ بفحصها.
+    await this.assertNotSettledByJustification(request);
+
     // DM==HR dedup: لو المدير نفسه HR → تخطي PENDING_HR والاعتماد مباشرة
     const dmIsHR = request.leaveType.requiresApproval ? await this.isManagerAlsoHR(managerId) : false;
     const newStatus = request.leaveType.requiresApproval && !dmIsHR ? 'PENDING_HR' : 'APPROVED';
@@ -1151,18 +1171,7 @@ export class LeaveRequestsService {
     // يومٌ حُسِم بتبريرٍ لا يُحسَم ثانيةً بإجازة. والموافقةُ تُرَدّ لا تُسكَّت: الإجازةُ
     // تَخصم من الرصيد، والتبريرُ خَصَم من الراتب أو من الرصيد، فاجتماعُهما حسمان
     // عن يومٍ واحد. والقرارُ لمن يراجع: إمّا يُلغي حسمَ التبرير ثم يوافق، أو يَرفض.
-    const settledDays = await this.findDaysSettledByJustification(
-      request.employeeId, request.startDate, request.endDate,
-    );
-    if (settledDays.length > 0) {
-      throw new BadRequestException({
-        code: 'DAY_ALREADY_SETTLED_BY_JUSTIFICATION',
-        message:
-          `لا يمكن اعتماد الإجازة: عولج ${settledDays.join('، ')} بتبرير عليه خصم. ` +
-          'يُلغى خصم التبرير أولاً أو يُرفض طلب الإجازة',
-        details: { settledDays },
-      });
-    }
+    await this.assertNotSettledByJustification(request);
 
     const year = new Date(request.startDate).getFullYear();
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -1603,6 +1612,7 @@ export class LeaveRequestsService {
        WHERE "employeeId" = $1
          AND "leaveTypeId" = $2
          AND "isHourlyLeave" = true
+         AND "deletedAt" IS NULL
          AND status IN ('APPROVED', 'PENDING_MANAGER', 'PENDING_HR', 'PENDING_SUBSTITUTE')
          AND EXTRACT(MONTH FROM "startDate") = EXTRACT(MONTH FROM $3::date)
          AND EXTRACT(YEAR  FROM "startDate") = EXTRACT(YEAR  FROM $3::date)`,

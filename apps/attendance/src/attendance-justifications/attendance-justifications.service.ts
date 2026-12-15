@@ -5,6 +5,13 @@ import { ManagerReviewDto } from './dto/manager-review.dto';
 import { HrReviewDto } from './dto/hr-review.dto';
 import { BulkHrReviewDto, BulkManagerReviewDto } from './dto/bulk-review.dto';
 
+interface OverlappingHourlyLeave {
+  id: string;
+  status: string;
+  startTime: string | null;
+  endTime: string | null;
+}
+
 @Injectable()
 export class AttendanceJustificationsService {
   private readonly logger = new Logger(AttendanceJustificationsService.name);
@@ -737,6 +744,27 @@ export class AttendanceJustificationsService {
       });
     }
 
+    // تُحسَب الفترةُ قبل أي تعديل: اعتمادُ التبرير يُصفِّر دقائقَ الانصراف المبكر
+    // في سجل الحضور، فلو قُرِئت بعده لضاعت حدودُها.
+    const overlappingLeaves = dto.decision === 'APPROVE' || dto.decision === 'APPROVE_WITH_DEDUCTION'
+      ? await this.findOverlappingHourlyLeaves(justification)
+      : [];
+
+    // إجازةٌ ساعيةٌ معتمدةٌ عن الفترة نفسها، ثم خصمٌ من رصيد السنوية أو المرضية =
+    // حسمان عن وقتٍ واحد. أما الخصمُ من الوقت فكشفُ الراتب يَطرح منه المغطَّى بالإجازة.
+    if (
+      dto.decision === 'APPROVE_WITH_DEDUCTION' &&
+      (dto.deductFrom === 'ANNUAL_LEAVE' || dto.deductFrom === 'SICK_LEAVE') &&
+      overlappingLeaves.some((l) => l.status === 'APPROVED')
+    ) {
+      throw new BadRequestException({
+        code: 'PERIOD_ALREADY_COVERED_BY_LEAVE',
+        message: 'لا يمكن الخصم من رصيد الإجازة: توجد إجازة ساعية معتمدة عن الفترة نفسها',
+        details: overlappingLeaves.filter((l) => l.status === 'APPROVED')
+          .map((l) => ({ leaveRequestId: l.id, startTime: l.startTime, endTime: l.endTime })),
+      });
+    }
+
     if (dto.decision === 'APPROVE') {
       // HR وافقت → حل التنبيه أولاً ثم تحديث التبرير
       await this.resolveAlert(justification.alertId, hrId, 'Justification approved by HR');
@@ -752,6 +780,7 @@ export class AttendanceJustificationsService {
       });
       await this.restoreTardinessOffset(justification);
       await this.restoreEarlyLeaveOffset(justification);
+      await this.closePendingHourlyLeaves(overlappingLeaves, justification.employeeId, id, hrId);
       await this.notifyEmployee(
         justification.employeeId,
         'تمت الموافقة على تبريرك', 'Justification Approved',
@@ -785,6 +814,7 @@ export class AttendanceJustificationsService {
       } else {
         await this.applyDeduction(id, justification.alertId);
       }
+      await this.closePendingHourlyLeaves(overlappingLeaves, justification.employeeId, id, hrId);
       const fromLeave = dto.deductFrom === 'ANNUAL_LEAVE' || dto.deductFrom === 'SICK_LEAVE';
       const leaveLabel = dto.deductFrom === 'SICK_LEAVE' ? 'المرضية' : 'السنوية';
       await this.notifyEmployee(
@@ -991,6 +1021,135 @@ export class AttendanceJustificationsService {
       });
     } catch (err: any) {
       this.logger.error(`issueWarning failed for ${justification.employeeId}: ${err?.message}`);
+    }
+  }
+
+  /**
+   * الإجازاتُ الساعيةُ اليدوية (معلَّقةً أو معتمدة) التي تتقاطع مع الفترة التي
+   * يعالجها التبرير — أو التي ربطها الموظفُ بالتبرير صراحةً.
+   *
+   * والفترةُ من البصمة لا من الوردية: الانصرافُ المبكر يبدأ من بصمة الخروج ويمتد
+   * بدقائقه، والتأخيرُ ينتهي عند بصمة الدخول. فطلبٌ صباحيٌّ لا يُغلَق بتبرير انصرافٍ
+   * مسائيٍّ في اليوم نفسه. وما لا تُعرَف فترتُه لا يُغلَق به إلا الطلبُ المربوط.
+   */
+  private async findOverlappingHourlyLeaves(justification: any): Promise<OverlappingHourlyLeave[]> {
+    const alert = justification.alert;
+    if (!alert?.date) return [];
+
+    let from: number | null = null;
+    let to: number | null = null;
+    if (['ABSENT', 'ANOMALY_NO_STAMP'].includes(alert.alertType)) {
+      from = 0;
+      to = 24 * 60;
+    } else if (['LATE', 'EARLY_LEAVE'].includes(alert.alertType) && justification.attendanceRecordId) {
+      const record = await this.prisma.attendanceRecord.findUnique({
+        where: { id: justification.attendanceRecordId },
+        select: { clockInTime: true, clockOutTime: true, lateMinutes: true, earlyLeaveMinutes: true },
+      });
+      // البصماتُ محفوظةٌ بالتوقيت العالمي، وأوقاتُ الإجازة الساعية بالتوقيت المحلي (+3)
+      const localMinutes = (d: Date) => (d.getUTCHours() * 60 + d.getUTCMinutes() + 3 * 60) % (24 * 60);
+      if (alert.alertType === 'LATE' && record?.clockInTime && record.lateMinutes > 0) {
+        to = localMinutes(record.clockInTime);
+        from = to - record.lateMinutes;
+      } else if (alert.alertType === 'EARLY_LEAVE' && record?.clockOutTime && record.earlyLeaveMinutes > 0) {
+        from = localMinutes(record.clockOutTime);
+        to = from + record.earlyLeaveMinutes;
+      }
+    }
+
+    const rows = await this.prisma.$queryRawUnsafe<OverlappingHourlyLeave[]>(
+      `SELECT id, status::text AS status, "startTime", "endTime"
+       FROM leaves.leave_requests
+       WHERE "employeeId" = $1
+         AND "startDate"::date = $2::date
+         AND "isHourlyLeave" = true
+         AND COALESCE(source, 'EMPLOYEE_REQUEST') = 'EMPLOYEE_REQUEST'
+         AND status IN ('PENDING_SUBSTITUTE', 'PENDING_MANAGER', 'PENDING_HR', 'APPROVED')
+         AND "deletedAt" IS NULL`,
+      justification.employeeId, new Date(alert.date).toISOString().split('T')[0],
+    );
+
+    const toMinutes = (t: string) => {
+      const [h, m] = t.split(':').map(Number);
+      return h * 60 + m;
+    };
+    return rows.filter((l) => {
+      if (l.id === justification.leaveRequestId) return true;
+      if (from === null || to === null || !l.startTime || !l.endTime) return false;
+      return toMinutes(l.startTime) < to && toMinutes(l.endTime) > from;
+    });
+  }
+
+  /**
+   * اعتُمد التبرير ⇒ يُلغى الطلبُ الساعيُّ المعلَّق عن الفترة نفسها ويُفَكّ حجزُ رصيده.
+   *
+   * كان يبقى معلَّقاً بعد أن سُوّيت الفترة، فيُحسَب من حصة الساعتين ويظهر للموظف
+   * أن طلبَه التالي كلَّه سيُخصَم. (ظهر على طلب 10 كانون الأول 2026 بعد تبريرٍ بخصم.)
+   *
+   * إلغاءٌ لا حذف، مع سببٍ مكتوبٍ وسطرٍ في سجل الطلب. والمعتمَدةُ لا تُمَسّ.
+   * وفشلُه لا يُبطِل قرارَ التبرير: القرارُ نفَذ، واعتمادُ الطلب لاحقاً يمنعه فحصُ
+   * خدمة الإجازات إن كان عليه خصم.
+   */
+  private async closePendingHourlyLeaves(
+    leaves: OverlappingHourlyLeave[], employeeId: string, justificationId: string, hrId: string,
+  ): Promise<void> {
+    const reason = 'أُلغي تلقائياً: عولجت الفترة نفسها بتبرير حضور معتمد';
+    for (const leave of leaves.filter((l) => l.status.startsWith('PENDING_'))) {
+      try {
+        const closed = await this.prisma.$transaction(async (tx) => {
+          // الشرطُ على الحالة المقروءة: لو بُتَّ في الطلب بين القراءة والكتابة لم يُمَسّ
+          const rows = await tx.$queryRawUnsafe<Array<{
+            leaveTypeId: string; year: number; days: number; hours: number;
+          }>>(
+            `UPDATE leaves.leave_requests
+             SET status = 'CANCELLED', "cancelReason" = $2, "cancelledBy" = $3,
+                 "cancelledAt" = NOW(), "updatedAt" = NOW()
+             WHERE id = $1 AND status::text = $4 AND "deletedAt" IS NULL
+             RETURNING "leaveTypeId", EXTRACT(YEAR FROM "startDate")::int AS year,
+                       COALESCE("totalDays", 0)::float AS days,
+                       COALESCE("durationHours", 0)::float AS hours`,
+            leave.id, reason, hrId, leave.status,
+          );
+          const r = rows[0];
+          if (!r) return false;
+
+          await tx.$executeRawUnsafe(
+            `UPDATE leaves.leave_balances b
+             SET "pendingDays"   = GREATEST(0, b."pendingDays" - $1::float),
+                 "pendingHours"  = GREATEST(0, b."pendingHours" - $2::float),
+                 "remainingDays" = CASE WHEN t."isUnlimited" THEN b."remainingDays"
+                                        ELSE b."remainingDays" + $1::float END,
+                 "updatedAt" = NOW()
+             FROM leaves.leave_types t
+             WHERE t.id = b."leaveTypeId"
+               AND b."employeeId" = $3 AND b."leaveTypeId" = $4 AND b.year = $5::int`,
+            r.days, r.hours, employeeId, r.leaveTypeId, r.year,
+          );
+          await tx.$executeRawUnsafe(
+            `INSERT INTO leaves.leave_request_history
+               (id, "leaveRequestId", action, "fromStatus", "toStatus", "performedBy", notes, "createdAt")
+             VALUES (gen_random_uuid()::text, $1, 'CANCEL', $2, 'CANCELLED', $3, $4, NOW())`,
+            leave.id, leave.status, hrId, `${reason} (${justificationId})`,
+          );
+          return true;
+        });
+        if (!closed) continue;
+
+        await this.prisma.$executeRawUnsafe(
+          `INSERT INTO users.notifications
+             (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", data, "isRead", "createdAt")
+           SELECT gen_random_uuid()::text, e."userId", 'LEAVE_REQUEST_CANCELLED'::users."NotificationType",
+                  'أُغلق طلب إجازتك الساعية', 'Hourly Leave Request Closed', $2::text, $3::text, $4::jsonb, false, NOW()
+           FROM users.employees e
+           WHERE e.id = $1 AND e."userId" IS NOT NULL AND e."deletedAt" IS NULL`,
+          employeeId,
+          `أُغلق طلب إجازتك الساعية ${leave.startTime}–${leave.endTime} لأن الفترة نفسها عولجت بتبرير معتمد، ولم يُحسب من رصيدك`,
+          'Your hourly leave request was closed because the same period was settled by an approved justification',
+          JSON.stringify({ leaveRequestId: leave.id }),
+        );
+      } catch (err: any) {
+        this.logger.error(`closePendingHourlyLeaves failed for leave ${leave.id}: ${err?.message}`);
+      }
     }
   }
 
