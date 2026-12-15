@@ -1,10 +1,35 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateSurveyDto } from './dto/create-survey.dto';
+import { SurveySentimentService } from './survey-sentiment.service';
+
+// سجل المتابعة يُقرأ مع الاستبيان نفسه
+const WITH_FOLLOW_UPS = { followUps: { orderBy: { at: 'asc' as const } } };
 
 @Injectable()
 export class SurveysService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly sentiment: SurveySentimentService,
+  ) {}
+
+  // شكل الاستبيان في كل الردود: نسب التقييم واسم من عبّأه وسجل المتابعة، بلا حقول التصنيف الداخلية
+  private async present(surveys: any[]): Promise<any[]> {
+    // استعلام واحد لكل الأسماء بدل استعلام لكل سطر
+    const names = await this.resolveUserNames(
+      surveys.flatMap((s) => [s.createdByUserId, ...s.followUps.map((f: any) => f.byUserId)]),
+    );
+    return surveys.map(({ followUps, sentimentCheckedAt, sentimentAttempts, sentimentRetryAt, ...s }) =>
+      this.attachRatingPercents({
+        ...s,
+        podiatryWeightedScore: this.computePodiatryWeightedScore(s),
+        createdByName: names[s.createdByUserId] ?? null,
+        followUpHistory: followUps.map((f: any) => ({
+          status: f.status, note: f.note, byUserId: f.byUserId, byName: names[f.byUserId] ?? null, at: f.at,
+        })),
+      }),
+    );
+  }
 
   // يجيب آخر حالة غير محذوفة للمريض بهداك القسم + قائمة المعالجين المسؤولين عنها حالياً.
   // لو ما في حالة أصلاً، بيرجع قائمة فاضية بدون أي خطأ — الاستبيان لازم ينحفظ بكل الأحوال.
@@ -195,24 +220,17 @@ export class SurveysService {
         additionalNotes: dto.additionalNotes,
         createdByUserId: userId,
       },
+      include: WITH_FOLLOW_UPS,
     });
-    const creatorNames = await this.resolveUserNames([created.createdByUserId]);
-    return this.attachRatingPercents({
-      ...created,
-      podiatryWeightedScore: this.computePodiatryWeightedScore(created),
-      createdByName: created.createdByUserId ? creatorNames[created.createdByUserId] ?? null : null,
-    });
+    // بالخلفية: الحفظ لا ينتظر التصنيف
+    if (created.additionalNotes?.trim()) this.sentiment.kick();
+    return (await this.present([created]))[0];
   }
 
   async findOne(id: string) {
-    const survey = await this.prisma.patientSurvey.findFirst({ where: { id } });
+    const survey = await this.prisma.patientSurvey.findFirst({ where: { id }, include: WITH_FOLLOW_UPS });
     if (!survey) throw new NotFoundException({ code: 'SURVEY_NOT_FOUND', message: 'الاستبيان غير موجود' });
-    const creatorNames = await this.resolveUserNames([survey.createdByUserId]);
-    return this.attachRatingPercents({
-      ...survey,
-      podiatryWeightedScore: this.computePodiatryWeightedScore(survey),
-      createdByName: survey.createdByUserId ? creatorNames[survey.createdByUserId] ?? null : null,
-    });
+    return (await this.present([survey]))[0];
   }
 
   // أسماء حقول التقييم — مصدر واحد تُبنى منه إحصائية كل سؤال، فلا يُنسى حقلٌ
@@ -247,12 +265,24 @@ export class SurveysService {
     return range;
   }
 
+  // NONE = بلا قيمة. وقيمة مجهولة تُرفض بدل أن ترجع قائمة فارغة بلا سبب ظاهر
+  private filterValue(field: string, value: string, allowed: string[]): string | null {
+    if (value === 'NONE') return null;
+    if (allowed.includes(value)) return value;
+    throw new BadRequestException({
+      code: 'INVALID_FILTER', message: `${field} يجب أن يكون واحداً من: ${[...allowed, 'NONE'].join('، ')}`,
+    });
+  }
+
   async findAll(query: {
     patientId?: string;
     department?: string;
     search?: string;
     dateFrom?: string;
     dateTo?: string;
+    sentiment?: string;
+    overallPercentBelow?: string;
+    followUpStatus?: string;
     page?: number;
     limit?: number;
   }) {
@@ -263,6 +293,22 @@ export class SurveysService {
     if (query.department) where.department = query.department;
     const createdAtRange = this.buildCreatedAtRange(query.dateFrom, query.dateTo);
     if (createdAtRange) where.createdAt = createdAtRange;
+    if (query.sentiment) {
+      where.sentiment = this.filterValue('sentiment', query.sentiment, ['POSITIVE', 'NEGATIVE']);
+    }
+    if (query.followUpStatus) {
+      where.followUpStatus = this.filterValue(
+        'followUpStatus', query.followUpStatus, ['NEEDS_CONTACT', 'CUSTOMER_SERVICE', 'CONTACTED'],
+      );
+    }
+    if (query.overallPercentBelow) {
+      const below = Number(query.overallPercentBelow);
+      if (!(below > 0 && below <= 100)) {
+        throw new BadRequestException({ code: 'INVALID_FILTER', message: 'overallPercentBelow يجب أن يكون بين 1 و100' });
+      }
+      // (التقييم ÷ 5 × 100) < N ⇔ التقييم < N ÷ 20، والتقييم عدد صحيح
+      where.overallCompanyRating = { lt: Math.ceil(below / 20) };
+    }
 
     // بحث باسم المريض أو رقمه أو هاتفه. كل كلمة في عبارة البحث يجب أن تُطابق أحد
     // الحقول (AND بين الكلمات، OR بين الحقول) — فـ«جوان مصطفى» تُطابق الاسم الأول
@@ -288,19 +334,11 @@ export class SurveysService {
       this.prisma.patientSurvey.findMany({
         where, skip: (page - 1) * limit, take: limit,
         orderBy: { createdAt: 'desc' },
+        include: WITH_FOLLOW_UPS,
       }),
       this.prisma.patientSurvey.count({ where }),
     ]);
-    // استعلام واحد لكل الصفحة بدل استعلام لكل سطر
-    const creatorNames = await this.resolveUserNames(items.map((s) => s.createdByUserId));
-    const itemsWithScore = items.map((s) =>
-      this.attachRatingPercents({
-        ...s,
-        podiatryWeightedScore: this.computePodiatryWeightedScore(s),
-        createdByName: s.createdByUserId ? creatorNames[s.createdByUserId] ?? null : null,
-      }),
-    );
-    return { items: itemsWithScore, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
+    return { items: await this.present(items), page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
   }
 
   // ── متابعة الاستبيانات ────────────────────────────────────────────────────

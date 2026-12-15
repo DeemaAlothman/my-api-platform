@@ -205,6 +205,9 @@ services:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
       PHYSIO_SERVICE_URL: http://clinical-physio:4012
       PROSTHETICS_SERVICE_URL: http://clinical-prosthetics:4011
+      # تصنيف ملاحظات الاستبيانات. القيمة في .env على السيرفر فقط، وبدونها يتوقف التصنيف وحده
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      SURVEY_SENTIMENT_MODEL: ${SURVEY_SENTIMENT_MODEL:-}
       NODE_ENV: production
     volumes:
       - /var/data/patients_uploads:/app/uploads

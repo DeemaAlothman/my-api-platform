@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Put, Delete, Body, Param, Query,
+  Controller, Get, Post, Put, Patch, Delete, HttpCode, Body, Param, Query,
   UseGuards, UploadedFile, UseInterceptors, Req, Res, NotFoundException,
 } from '@nestjs/common';
 import type { Response } from 'express';
@@ -8,6 +8,8 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { PatientsService } from './patients.service';
 import { SurveysService } from '../surveys/surveys.service';
 import { CreateSurveyDto } from '../surveys/dto/create-survey.dto';
+import { SurveyFollowUpDto, SurveySentimentDto } from '../surveys/dto/follow-up.dto';
+import { SurveyFollowUpService } from '../surveys/survey-follow-up.service';
 import { patientDocumentMulterOptions } from './patient-files.config';
 import { CreatePatientDto } from './dto/create-patient.dto';
 import { UpdatePatientDto } from './dto/update-patient.dto';
@@ -57,6 +59,7 @@ export class PatientsController {
   constructor(
     private readonly service: PatientsService,
     private readonly surveys: SurveysService,
+    private readonly surveyFollowUps: SurveyFollowUpService,
   ) {}
 
   // ── Patients ──────────────────────────────────────────────────────
@@ -114,9 +117,12 @@ export class PatientsController {
     @Query('dateTo') dateTo?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('sentiment') sentiment?: string,
+    @Query('overallPercentBelow') overallPercentBelow?: string,
+    @Query('followUpStatus') followUpStatus?: string,
   ) {
     return this.surveys.findAll({
-      patientId, department, search, dateFrom, dateTo,
+      patientId, department, search, dateFrom, dateTo, sentiment, overallPercentBelow, followUpStatus,
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
     });
@@ -143,6 +149,21 @@ export class PatientsController {
   @Get('surveys/:id')
   @Permission(PERMISSIONS.CLINIC_PATIENTS.SURVEYS_VIEW)
   findOneSurvey(@Param('id') id: string) {
+    return this.surveys.findOne(id);
+  }
+
+  @Post('surveys/:id/follow-up')
+  @HttpCode(200)
+  @Permission(PERMISSIONS.CLINIC_PATIENTS.SURVEYS_FOLLOW_UP)
+  async followUpSurvey(@Param('id') id: string, @Body() dto: SurveyFollowUpDto, @User() user: any) {
+    await this.surveyFollowUps.advance(id, dto, user.userId);
+    return this.surveys.findOne(id);
+  }
+
+  @Patch('surveys/:id/sentiment')
+  @Permission(PERMISSIONS.CLINIC_PATIENTS.SURVEYS_FOLLOW_UP)
+  async correctSurveySentiment(@Param('id') id: string, @Body() dto: SurveySentimentDto) {
+    await this.surveyFollowUps.setSentiment(id, dto);
     return this.surveys.findOne(id);
   }
 

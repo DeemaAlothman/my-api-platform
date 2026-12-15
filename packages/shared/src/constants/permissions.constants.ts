@@ -264,6 +264,7 @@ export const PERMISSIONS = {
     CREATE_NOTES:     'clinic.patients.create_notes',
     SURVEYS_CREATE:   'clinic.patients.surveys.create',
     SURVEYS_VIEW:     'clinic.patients.surveys.view',
+    SURVEYS_FOLLOW_UP: 'clinic.patients.surveys.follow_up', // إجراء المتابعة وتصحيح تصنيف الملاحظة
   },
   CLINIC_PROSTHETICS: {
     CASE_VIEW:         'clinic.prosthetics.case.view',

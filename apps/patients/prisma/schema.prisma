@@ -308,12 +308,40 @@ model PatientSurvey {
 
   additionalNotes String? @db.Text
 
+  // تصنيف الملاحظة: POSITIVE | NEGATIVE — null: بلا ملاحظة، أو لم يُصنَّف بعد
+  sentiment          String?
+  // AI | MANUAL — اليدوي لا يُكتب فوقه
+  sentimentSource    String?
+  // داخلية لدورة التصنيف، لا تخرج في الـ API
+  sentimentCheckedAt DateTime?
+  sentimentAttempts  Int       @default(0)
+  sentimentRetryAt   DateTime?
+
+  // إجراء المتابعة: null → NEEDS_CONTACT → CUSTOMER_SERVICE → CONTACTED
+  followUpStatus String?
+  followUpNote   String?          @db.Text
+  followUps      SurveyFollowUp[]
+
   createdAt       DateTime @default(now())
   createdByUserId String
 
   @@index([patientId])
   @@index([department])
   @@map("patient_surveys")
+}
+
+// سجل خطوات المتابعة — إضافة فقط، لا يُعدَّل سطر ولا يُحذف
+model SurveyFollowUp {
+  id       String        @id @default(uuid())
+  surveyId String
+  survey   PatientSurvey @relation(fields: [surveyId], references: [id], onDelete: Cascade)
+  status   String
+  note     String?       @db.Text
+  byUserId String
+  at       DateTime      @default(now())
+
+  @@index([surveyId, at])
+  @@map("survey_follow_ups")
 }
 
 // سجل إشعارات «استبيان رضا مطلوب» — سطر لكل جهة وحالة، فلا يُرسل الإشعار
