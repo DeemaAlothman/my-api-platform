@@ -1,12 +1,34 @@
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
+// لا عمودَ للرمز بالجدول، فيُشتقّ من الكود. وعملةٌ خارج القائمة رمزُها null.
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  USD: '$',
+  EUR: '€',
+  SYP: 'ل.س',
+  TRY: '₺',
+};
+
 @Injectable()
 export class CurrenciesService {
   constructor(private readonly prisma: PrismaService) {}
 
   listCurrencies() {
     return this.prisma.currency.findMany({ orderBy: { code: 'asc' } });
+  }
+
+  /** قائمةٌ لأيِّ مستخدمٍ مسجَّل: الحقولُ تُنتقى بالاسم، فعمودٌ يُضاف لاحقاً لا يتسرَّب. */
+  async listCurrencyOptions() {
+    const rows = await this.prisma.currency.findMany({
+      select: { id: true, code: true, name: true },
+      orderBy: { code: 'asc' },
+    });
+    return rows.map((c) => ({
+      id: c.id,
+      code: c.code,
+      name: c.name,
+      symbol: CURRENCY_SYMBOLS[c.code.trim().toUpperCase()] ?? null,
+    }));
   }
 
   async createCurrency(code: string, name: string) {

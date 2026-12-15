@@ -25,6 +25,14 @@ export class CurrenciesController {
     return this.service.listCurrencies();
   }
 
+  // للنوافذ خارج الصندوق (كمعالجة طلب الصيانة): يكفي تسجيلُ الدخول، وعمداً بلا
+  // @Permission — فصلاحيةُ صندوقٍ تُظهر لصاحبها تاباتِ الصندوق كلَّها.
+  // ولذلك لا تُرجِع إلا الاسمَ والرمز: لا حدَّ موافقةٍ ولا رصيد.
+  @Get('options')
+  options() {
+    return this.service.listCurrencyOptions();
+  }
+
   @Post()
   @Permission(PERMISSIONS.CASHBOX.BOXES_MANAGE)
   create(@Body() dto: CreateCurrencyDto) {
