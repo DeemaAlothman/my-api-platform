@@ -294,6 +294,27 @@ export class LeaveRequestsService {
   }
 
   /**
+   * حجزُ الطلب قبل البتّ فيه: يُقفَل سطرُه ويُتحقَّق أن حالتَه ما زالت كما قُرئت.
+   *
+   * فحصُ الحالة قبل المعاملة لا يكفي: ضغطتان متلاحقتان تقرآن الحالةَ نفسَها فتنفُذان
+   * معاً ويُحسَب الرصيدُ مرتين. (ظهر على إجازة 19 تشرين الثاني 2026: اعتمادان بينهما
+   * أربعُ ثوانٍ.) وهنا تنتظر الثانيةُ الأولى ثم لا تجد الحالةَ فتُرَدّ.
+   */
+  private async claimForDecision(tx: any, request: { id: string; status: any }): Promise<void> {
+    const claimed = await tx.leaveRequest.updateMany({
+      where: { id: request.id, status: request.status },
+      data: { updatedAt: new Date() },
+    });
+    if (claimed.count === 0) {
+      throw new BadRequestException({
+        code: 'REQUEST_ALREADY_PROCESSED',
+        message: 'تم البتّ في هذا الطلب قبل لحظات — حدّث الصفحة',
+        details: [],
+      });
+    }
+  }
+
+  /**
    * إعادةُ ساعات الإجازة الساعية إلى الرصيد عند إلغائها أو رفضها.
    *
    * `updateLeaveBalance` تُعيد الأيام وحدَها، فكانت الساعاتُ تبقى محجوزةً بعد كل
@@ -794,6 +815,7 @@ export class LeaveRequestsService {
 
     // تحديث الحالة وحجز الأيام (داخل transaction لمنع race condition)
     const updated = await this.prisma.$transaction(async (tx) => {
+      await this.claimForDecision(tx, request);
       const result = await tx.leaveRequest.update({
         where: { id },
         data: {
@@ -909,6 +931,7 @@ export class LeaveRequestsService {
 
     const year = new Date(request.startDate).getFullYear();
     await this.prisma.$transaction(async (tx) => {
+      await this.claimForDecision(tx, request);
       await tx.leaveRequest.update({
         where: { id },
         data: {
@@ -1069,6 +1092,7 @@ export class LeaveRequestsService {
     const newStatus = request.leaveType.requiresApproval && !dmIsHR ? 'PENDING_HR' : 'APPROVED';
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      await this.claimForDecision(tx, request);
       const result = await tx.leaveRequest.update({
         where: { id },
         data: {
@@ -1145,6 +1169,7 @@ export class LeaveRequestsService {
 
     const year = new Date(request.startDate).getFullYear();
     const updated = await this.prisma.$transaction(async (tx) => {
+      await this.claimForDecision(tx, request);
       const result = await tx.leaveRequest.update({
         where: { id },
         data: {
@@ -1198,6 +1223,7 @@ export class LeaveRequestsService {
 
     const year = new Date(request.startDate).getFullYear();
     const updated = await this.prisma.$transaction(async (tx) => {
+      await this.claimForDecision(tx, request);
       const result = await tx.leaveRequest.update({
         where: { id },
         data: {
@@ -1264,6 +1290,7 @@ export class LeaveRequestsService {
 
     const year = new Date(request.startDate).getFullYear();
     const updated = await this.prisma.$transaction(async (tx) => {
+      await this.claimForDecision(tx, request);
       const result = await tx.leaveRequest.update({
         where: { id },
         data: {
@@ -1519,6 +1546,7 @@ export class LeaveRequestsService {
     const leaveTypeName = (request as any).leaveType?.nameAr ?? 'إجازة';
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      await this.claimForDecision(tx, request);
       const result = await tx.leaveRequest.update({
         where: { id },
         data: {
