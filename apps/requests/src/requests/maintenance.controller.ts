@@ -1,10 +1,10 @@
-import { Controller, Get, Post, Body, Param, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, UseGuards, Headers } from '@nestjs/common';
 import { MaintenanceService } from './maintenance.service';
 import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard } from '@shared';
 import { Permission } from '@shared';
 import { User } from '@shared/auth';
-import { CreateMaintenanceDto, LogisticsDecisionDto, MaintenanceDecisionDto, MaintenanceCostsDto, MaintenanceCloseDto, CorrectMaintenanceAmountDto } from './dto/maintenance.dto';
+import { CreateMaintenanceDto, LogisticsDecisionDto, MaintenanceDecisionDto, MaintenanceCostsDto, MaintenanceCloseDto, CorrectMaintenanceAmountDto, MaintenanceDisburseDto } from './dto/maintenance.dto';
 
 @Controller('requests/maintenance')
 export class MaintenanceController {
@@ -81,12 +81,15 @@ export class MaintenanceController {
 
   // ── مسار الصرف والإنجاز ────────────────────────────────────────
 
-  // أمين الصندوق الرئيسي: صرف المبلغ
+  // أمين الصندوق: صرف المبلغ من صندوقه — يُنشئ أمر الصرف في الصندوق ويسحب المبلغ
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @Permission('requests:cashbox-disburse')
   @Post(':id/cashbox-disburse')
-  cashboxDisburse(@User() user: any, @Param('id') id: string, @Body() dto?: MaintenanceDecisionDto) {
-    return this.maintenance.cashboxDisburse(id, user.userId, dto?.notes);
+  cashboxDisburse(
+    @User() user: any, @Param('id') id: string, @Headers('authorization') authorization: string,
+    @Body() dto?: MaintenanceDisburseDto,
+  ) {
+    return this.maintenance.cashboxDisburse(id, user.userId, authorization, dto);
   }
 
   // اللوجستي: تأكيد استلام المبلغ ← قيد التنفيذ

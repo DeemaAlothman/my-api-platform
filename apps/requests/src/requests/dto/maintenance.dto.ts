@@ -88,6 +88,15 @@ export class MaintenanceDecisionDto {
   notes?: string;
 }
 
+/** أمينُ الصندوق يَصرف. الصندوقُ يُرسَل حين يكون له أكثرُ من واحد، وإلا أُخذ صندوقُه الوحيد. */
+export class MaintenanceDisburseDto {
+  @IsOptional() @IsString()
+  cashBoxId?: string;
+
+  @IsOptional() @IsString()
+  notes?: string;
+}
+
 /** اللوجستيُّ يُدخِل الكلفتين عند الإنجاز — حقلان مستقلّان، كلاهما مطلوب. */
 export class MaintenanceCostsDto {
   @IsNumber() @Min(0)

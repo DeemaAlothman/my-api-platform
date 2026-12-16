@@ -1,7 +1,8 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CashBoxesService } from '../cashboxes/cashboxes.service';
-import { DisbursementDto, ReceiptDto, HandoverDto, RefillDto, DepositDto, ListTransactionsQueryDto } from './dto/transaction.dto';
+import { MaintenanceLinkService } from './maintenance-link.service';
+import { DisbursementDto, MaintenanceDisbursementDto, ReceiptDto, HandoverDto, RefillDto, DepositDto, ListTransactionsQueryDto } from './dto/transaction.dto';
 import {
   ApprovalChainService, ApprovalKind, ApproverRole,
   APPROVAL_CHAIN, LAST_STEP_ORDER,
@@ -19,6 +20,7 @@ export class TransactionsService {
     private readonly prisma: PrismaService,
     private readonly cashBoxes: CashBoxesService,
     private readonly chain: ApprovalChainService,
+    private readonly maintenance: MaintenanceLinkService,
   ) {}
 
   private async getMainBox() {
@@ -324,6 +326,99 @@ export class TransactionsService {
         chain: APPROVAL_CHAIN.map((s) => s.approverRole),
       });
       await this.notifyStepTurn(created, box.name, APPROVAL_CHAIN[0].approverRole, 'DISBURSEMENT', userId);
+    }
+    return created;
+  }
+
+  /** صندوقُ من يَصرف: الوحيدُ إن كان واحداً، والمختارُ إن تعدَّدت — ولا يُصرَف من صندوقِ غيره. */
+  private async ownBoxForDisbursement(userId: string, cashBoxId?: string) {
+    const mine = (await this.cashBoxes.listMine(userId)).filter((b) => b.isActive);
+    if (!mine.length) {
+      throw new ForbiddenException({
+        code: 'NO_CASHBOX_ASSIGNED', message: 'لست أميناً على أي صندوق فعّال — لا يمكنك صرف مبلغ الصيانة',
+      });
+    }
+    if (cashBoxId) {
+      const box = mine.find((b) => b.id === cashBoxId);
+      if (!box) throw new ForbiddenException({ code: 'CASHBOX_NOT_YOURS', message: 'الصرف من صندوقك أنت فقط' });
+      return box;
+    }
+    if (mine.length > 1) {
+      throw new BadRequestException({
+        code: 'CASHBOX_REQUIRED',
+        message: 'عندك أكثر من صندوق — حدّد الصندوق الذي تصرف منه',
+        details: mine.map((b) => ({ id: b.id, name: b.name, type: b.type })),
+      });
+    }
+    return mine[0];
+  }
+
+  /**
+   * صرفُ مبلغ طلب صيانة: أمرُ صرفٍ عاديٌّ بقواعد الصندوق نفسِها، مربوطٌ بالطلب.
+   *
+   * دون حدِّ العملة يُسحَب فوراً. ومن الحدِّ فما فوق يَمشي على مسار التواقيع، وخطوةُ
+   * المدير التنفيذي فيه موقَّعةٌ سلفاً إن كان وافق على الطلب. فإن بلغ المبلغُ الحدَّ ولا
+   * موافقةَ له على الطلب (طلبٌ سبق الحدَّ) بقيت خطوتُه تنتظره — فلا يَمرّ مبلغٌ بلا توقيعه.
+   */
+  async maintenanceDisbursement(requestId: string, dto: MaintenanceDisbursementDto, userId: string) {
+    const req = await this.maintenance.find(this.prisma, requestId);
+    const { amount, currencyId } = this.maintenance.assertPayable(req);
+    const box = await this.ownBoxForDisbursement(userId, dto.cashBoxId);
+    const balance = await this.cashBoxes.getBalance(box.id, currencyId);
+    if (balance < amount) {
+      throw new BadRequestException({
+        code: 'INSUFFICIENT_BALANCE',
+        message: `رصيد ${box.name} الحالي (${balance}) أقل من مبلغ الطلب (${amount})`,
+      });
+    }
+
+    const threshold = await this.ceoThresholdFor(currencyId);
+    const needsChain = threshold !== null && amount >= threshold;
+    const d = req.details;
+    const ceoApproval = d.executiveApprovedBy
+      ? {
+          reviewedBy: d.executiveApprovedBy as string,
+          reviewedAt: d.executiveApprovedAt ? new Date(d.executiveApprovedAt) : new Date(),
+          notes: `وافق ضمن طلب الصيانة ${req.requestNumber}`,
+        }
+      : undefined;
+
+    const created = await this.createTx({
+      data: {
+        cashBoxId: box.id,
+        transactionType: 'DISBURSEMENT',
+        amount,
+        currencyId,
+        reason: `طلب صيانة ${req.requestNumber}${d.assetType ? ` — ${d.assetType}` : ''}`,
+        isGeneralExpense: true,
+        maintenanceRequestId: requestId,
+        createdByUserId: userId,
+        status: needsChain ? 'PENDING_CEO_APPROVAL' : 'COMPLETED',
+        ...(needsChain
+          ? { approvalKind: 'DISBURSEMENT', approvalAttempt: 1, currentStepOrder: APPROVAL_CHAIN[0].stepOrder }
+          : { balanceBefore: balance, balanceAfter: balance - amount }),
+      },
+      include: { currency: true },
+      onCreated: async (tx, row) => {
+        await this.maintenance.onCreated(tx, row, box.name, userId, dto.notes);
+        if (needsChain) await this.chain.createSteps(tx, row.id, 'DISBURSEMENT', 1, ceoApproval);
+      },
+    }).catch((e: any) => {
+      // نقرتان متزامنتان: الثانيةُ يَردُّها الفهرسُ الفريد ولا تَسحب شيئاً
+      if (e?.code === 'P2002') {
+        throw new ConflictException({ code: 'DISBURSEMENT_ALREADY_OPEN', message: 'لهذا الطلب أمر صرف قائم' });
+      }
+      throw e;
+    });
+
+    await this.audit('CASHBOX_MAINTENANCE_DISBURSEMENT', created.id, userId, box.name, {
+      amount: String(created.amount), currency: created.currency.code, maintenanceRequestId: requestId,
+      requestNumber: req.requestNumber, status: created.status, ceoApprovedInMaintenance: !!ceoApproval,
+    });
+    if (needsChain) {
+      await this.notifyStepTurn(created, box.name, APPROVAL_CHAIN[0].approverRole, 'DISBURSEMENT', userId);
+    } else {
+      await this.maintenance.notifyDisbursed(requestId);
     }
     return created;
   }
@@ -641,8 +736,15 @@ export class TransactionsService {
     });
     this.assertDecided(marked.count === 1);
 
+    // التاليةُ أولُ خطوةٍ لم تُوقَّع: خطوةُ المدير التنفيذي تكون موقَّعةً سلفاً في أوامر الصيانة
     const next = approved && !isLast
-      ? APPROVAL_CHAIN.find((s) => s.stepOrder > step.stepOrder) ?? null
+      ? (await this.prisma.cashApprovalStep.findFirst({
+          where: {
+            transactionId: id, kind: step.kind, attempt: step.attempt,
+            stepOrder: { gt: step.stepOrder }, status: 'PENDING',
+          },
+          orderBy: { stepOrder: 'asc' },
+        }))
       : null;
 
     const data: any = next
@@ -671,17 +773,38 @@ export class TransactionsService {
             // قرارُه الأول يُمحى. ويبقى `cancelReason` مكتوباً أنه طُلِب ورُفِض.
             : { approvalKind: null, approvalAttempt: null, currentStepOrder: null };
 
-    const advanced = await this.prisma.cashTransaction.updateMany({
+    // تُرَدُّ الخطوةُ كما كانت، فلا يَبقى توقيعٌ مُحتسَبٌ على مسارٍ لم يَتحرَّك
+    const undoStep = () => this.prisma.cashApprovalStep.updateMany({
+      where: { id: step.id },
+      data: { status: 'PENDING', reviewedBy: null, reviewedAt: null, notes: null },
+    }).catch(() => {});
+    const advance = (db: any): Promise<{ count: number }> => db.cashTransaction.updateMany({
       where: { id, approvalKind: kind as any, currentStepOrder: step.stepOrder },
       data,
     });
+
+    let advanced: { count: number };
+    if (t.maintenanceRequestId && !next) {
+      // القرارُ الأخيرُ على أمرِ صيانةٍ يُحرِّك الطلبَ معه في معاملةٍ واحدة
+      const outcome = kind === 'DISBURSEMENT'
+        ? (approved ? 'COMPLETED' : 'REJECTED')
+        : (approved ? 'CANCELLED' : 'COMPLETED');
+      try {
+        advanced = await this.prisma.$transaction(async (tx) => {
+          const res = await advance(tx);
+          if (res.count === 1) await this.maintenance.onDecision(tx, t, outcome, userId, reason);
+          return res;
+        });
+      } catch (e) {
+        await undoStep();
+        throw e;
+      }
+    } else {
+      advanced = await advance(this.prisma);
+    }
     if (advanced.count !== 1) {
-      // تبدَّل حالُ الأمر بين قراءتنا وكتابتنا — تُرَدُّ الخطوةُ كما كانت، فلا
-      // يَبقى توقيعٌ مُحتسَبٌ على مسارٍ لم يَتحرَّك
-      await this.prisma.cashApprovalStep.updateMany({
-        where: { id: step.id },
-        data: { status: 'PENDING', reviewedBy: null, reviewedAt: null, notes: null },
-      }).catch(() => {});
+      // تبدَّل حالُ الأمر بين قراءتنا وكتابتنا
+      await undoStep();
       this.assertDecided(false);
     }
 
@@ -698,7 +821,12 @@ export class TransactionsService {
       },
     );
 
-    await this.notifyAfterDecision(t as any, kind, step, next?.approverRole ?? null, approved, reason, userId);
+    await this.notifyAfterDecision(
+      t as any, kind, step, (next?.approverRole as ApproverRole) ?? null, approved, reason, userId,
+    );
+    if (t.maintenanceRequestId && approved && !next && kind === 'DISBURSEMENT') {
+      await this.maintenance.notifyDisbursed(t.maintenanceRequestId);
+    }
     // بمنظور الفاعل: من جَمَع منصبين يَعرف من الردِّ أن الدورَ صار إليه مرةً
     // أخرى، فلا يَنتظر إشعاراً ليُكمِل ما هو واقفٌ عليه
     return this.findOne(id, userId);
@@ -832,6 +960,9 @@ export class TransactionsService {
         });
       }
       await this.chain.createSteps(tx, id, 'CANCELLATION', attempt);
+      if (t.maintenanceRequestId) {
+        await this.maintenance.onDecision(tx, t, 'CANCELLATION_PENDING', userId, reason);
+      }
     });
 
     await this.audit('CASHBOX_CANCELLATION_REQUESTED', id, userId, t.cashBox.name, {
@@ -868,10 +999,17 @@ export class TransactionsService {
     // سحبُ طلبٍ لم يُنفَّذ يُقفِل مسارَه. وخطواتُه الباقيةُ تبقى PENDING كما هي:
     // سجلٌّ لأنها لم تُبلَغ أصلاً، و`approvalKind = null` هو الدليلُ أن المسارَ
     // أُقفِل — فلا يُمحى شيءٌ ولا يُكتَب قرارٌ لم يَتَّخذه أحد.
-    const ok = await this.transitionGuarded(id, t.status as TxStatus, {
-      status: 'CANCELLED', decidedByUserId: userId, decidedAt: new Date(),
+    const withdrawal = {
+      status: 'CANCELLED' as const, decidedByUserId: userId, decidedAt: new Date(),
       approvalKind: null, approvalAttempt: null, currentStepOrder: null,
-    });
+    };
+    const ok = t.maintenanceRequestId
+      ? await this.prisma.$transaction(async (tx) => {
+          const res = await tx.cashTransaction.updateMany({ where: { id, status: t.status }, data: withdrawal });
+          if (res.count === 1) await this.maintenance.onDecision(tx, t, 'WITHDRAWN', userId);
+          return res.count === 1;
+        })
+      : await this.transitionGuarded(id, t.status as TxStatus, withdrawal);
     this.assertDecided(ok);
     await this.audit('CASHBOX_TRANSACTION_CANCELLED', id, userId, t.cashBox.name, {
       amount: String(t.amount), currency: t.currency.code, fromStatus: t.status,

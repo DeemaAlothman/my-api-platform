@@ -485,7 +485,10 @@ export class ApprovalService {
     // في الصفحة نفسِها بدل أن تُجلَب باستعلاماتٍ منفصلة.
     const hasCashbox = await this.resolver.hasPermission(userId, 'requests:cashbox-disburse');
     if (hasCashbox) {
-      maintenanceOrConditions.push(`r.status::text = 'PENDING_CASHBOX'`);
+      // وما صرفه أمينُ الصندوق وينتظر تواقيعَ غيره ليس دورَه، فلا يُعرَض عليه
+      maintenanceOrConditions.push(
+        `(r.status::text = 'PENDING_CASHBOX' AND COALESCE(r.details->'cashDisbursement'->>'status', '') <> 'PENDING_APPROVAL')`,
+      );
       // `DONE` تَنتظر الإقفالَ بمرفقٍ — لكنْ في المسار الجديد وحدَه. وطلباتُ
       // المسار القديم (أنهاها الموظفُ المكلَّف من `ASSIGNED`) بلغت `DONE` ولا
       // إقفالَ لها، وتُميَّز بأن `costsEnteredAt` لم يُكتَب فيها قطّ.

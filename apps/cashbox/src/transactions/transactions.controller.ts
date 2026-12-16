@@ -1,7 +1,7 @@
 import { Controller, Get, Post, Patch, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { TransactionsService } from './transactions.service';
 import { CashBoxesService } from '../cashboxes/cashboxes.service';
-import { DisbursementDto, ReceiptDto, HandoverDto, RefillDto, DepositDto, RejectDto, ListTransactionsQueryDto } from './dto/transaction.dto';
+import { DisbursementDto, ReceiptDto, HandoverDto, RefillDto, DepositDto, RejectDto, ListTransactionsQueryDto, MaintenanceDisbursementDto } from './dto/transaction.dto';
 import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard } from '@shared';
 import { Permission } from '@shared';
@@ -35,6 +35,15 @@ export class TransactionsController {
   @Permission(PERMISSIONS.CASHBOX.TRANSACTIONS_CREATE)
   disbursement(@Body() dto: DisbursementDto, @User() user: any) {
     return this.service.disbursement(dto, user.userId);
+  }
+
+  // تُناديه خدمةُ الطلبات بتوكن أمين الصندوق نفسِه حين يَصرف مبلغَ طلب صيانة
+  @Post('maintenance/:requestId/disburse')
+  @Permission('requests:cashbox-disburse')
+  maintenanceDisbursement(
+    @Param('requestId') requestId: string, @Body() dto: MaintenanceDisbursementDto, @User() user: any,
+  ) {
+    return this.service.maintenanceDisbursement(requestId, dto, user.userId);
   }
 
   @Post('receipt')

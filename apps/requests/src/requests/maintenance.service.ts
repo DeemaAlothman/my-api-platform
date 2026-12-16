@@ -1,7 +1,10 @@
-import { Injectable, BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  Injectable, BadRequestException, ConflictException, ForbiddenException, HttpException, Logger, NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ApprovalResolverService } from './approval-resolver.service';
-import { CreateMaintenanceDto, LogisticsDecisionDto, RepairOption, CorrectMaintenanceAmountDto } from './dto/maintenance.dto';
+import { CreateMaintenanceDto, LogisticsDecisionDto, RepairOption, CorrectMaintenanceAmountDto, MaintenanceDisburseDto } from './dto/maintenance.dto';
 
 /** عملةٌ من عملات الصندوق، كما تُحفَظ في details.currency */
 type MaintenanceCurrency = { id: string; code: string; name: string };
@@ -13,6 +16,8 @@ type MaintenanceCurrency = { id: string; code: string; name: string };
  */
 @Injectable()
 export class MaintenanceService {
+  private readonly logger = new Logger(MaintenanceService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly resolver: ApprovalResolverService,
@@ -74,6 +79,22 @@ export class MaintenanceService {
 
   private static currencySnapshot(c: MaintenanceCurrency): MaintenanceCurrency {
     return { id: c.id, code: c.code, name: c.name };
+  }
+
+  /**
+   * يَكتب على الطلب بشرط ألّا يكون تبدَّل منذ قُرئ: خدمةُ الصندوق تَكتب عليه كذلك، فلا
+   * تَمحو كتابةٌ هنا رابطَ أمرِ صرفٍ أُنشئ في اللحظة نفسِها.
+   */
+  private async updateUnchanged(req: any, data: { status: string; details: any }) {
+    const res = await this.prisma.request.updateMany({
+      where: { id: req.id, status: req.status, updatedAt: req.updatedAt },
+      data: data as any,
+    });
+    if (res.count !== 1) {
+      throw new ConflictException({
+        code: 'REQUEST_CHANGED', message: 'تبدّل الطلب للتوّ — حدّث الصفحة وأعد المحاولة', details: [],
+      });
+    }
   }
 
   private async generateNumber(): Promise<string> {
@@ -331,8 +352,48 @@ export class MaintenanceService {
   // وكلُّ ما يُكتَب يذهب إلى `details` كما يفعل الملفُّ أصلاً مع
   // `managerApprovedBy` و`assignedAt` وغيرِها — فلا عمودَ جديد ولا ترحيلَ بنية.
 
-  /** أمينُ الصندوق يَصرف المبلغ ⇒ ينتقل الطلبُ إلى انتظار تأكيد اللوجستي. */
-  async cashboxDisburse(id: string, userId: string, notes?: string) {
+  /**
+   * إنشاءُ أمر الصرف في خدمة الصندوق، بتوكن أمين الصندوق نفسِه. والخدمةُ تَكتب الحركةَ
+   * وتُحرِّك الطلبَ في معاملةٍ واحدة، فلا يُكتَب هنا شيءٌ بعدها.
+   */
+  private async disburseFromCashbox(id: string, authorization: string, dto?: MaintenanceDisburseDto) {
+    const url = process.env.CASHBOX_SERVICE_URL || 'http://cashbox:4020';
+    let res: Response;
+    try {
+      res = await fetch(`${url}/api/v1/cashbox/transactions/maintenance/${encodeURIComponent(id)}/disburse`, {
+        method: 'POST',
+        headers: { authorization, 'content-type': 'application/json' },
+        body: JSON.stringify({ cashBoxId: dto?.cashBoxId || undefined, notes: dto?.notes }),
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch (e: any) {
+      this.logger.error(`تعذّر الوصول لخدمة الصندوق لصرف ${id}: ${e?.message ?? e}`);
+      throw new ServiceUnavailableException({
+        code: 'CASHBOX_UNAVAILABLE',
+        message: 'تعذّر الوصول لخدمة الصندوق — حدّث الصفحة وتأكد من حالة الطلب قبل إعادة المحاولة',
+        details: [],
+      });
+    }
+    if (!res.ok) {
+      const body: any = await res.json().catch(() => ({}));
+      if (res.status >= 500) this.logger.error(`خدمة الصندوق ردّت ${res.status} لصرف ${id}`);
+      throw new HttpException({
+        code: body.code ?? 'CASHBOX_ERROR',
+        message: body.message ?? 'تعذّر الصرف من الصندوق',
+        details: body.details ?? [],
+      }, res.status);
+    }
+  }
+
+  /**
+   * أمينُ الصندوق يَصرف المبلغ من صندوقه: يُنشَأ أمرُ الصرف ويُسحَب المبلغ.
+   *
+   * دون حدِّ العملة يُسحَب فوراً وينتقل الطلبُ لتأكيد اللوجستي. ومن الحدِّ فما فوق يبقى
+   * الطلبُ مكانَه (details.cashDisbursement.status = PENDING_APPROVAL) حتى تَكتمل تواقيعُ
+   * أمر الصرف، ولا يُسأل المديرُ التنفيذي ثانيةً إن كان وافق على الطلب.
+   */
+  async cashboxDisburse(id: string, userId: string, authorization: string, dto?: MaintenanceDisburseDto) {
+    const notes = dto?.notes;
     const req = await this.getMaintenance(id);
     if (req.status !== 'PENDING_CASHBOX') {
       throw new BadRequestException({
@@ -348,6 +409,12 @@ export class MaintenanceService {
         details: [{ field: 'currencyId' }],
       });
     }
+    if (Number(d?.amount) > 0) {
+      await this.disburseFromCashbox(id, authorization, dto);
+      return this.getMaintenance(id);
+    }
+
+    // بلا مبلغ: لا شيءَ يُسحَب، فيَمشي الطلبُ كما كان
     const details = {
       ...(req.details as any),
       disbursedBy: userId,
@@ -378,6 +445,13 @@ export class MaintenanceService {
     if (!['PENDING_EXECUTIVE', 'PENDING_CASHBOX'].includes(req.status)) {
       throw new BadRequestException({
         code: 'VALIDATION_ERROR', message: 'تصحيح المبلغ مسموح قبل الصرف فقط', details: [],
+      });
+    }
+    if ((req.details as any)?.cashDisbursement?.status === 'PENDING_APPROVAL') {
+      throw new ConflictException({
+        code: 'DISBURSEMENT_ALREADY_OPEN',
+        message: 'أمر الصرف مُنشأ وينتظر التواقيع — يُسحب أو يُرفض قبل تصحيح المبلغ',
+        details: [],
       });
     }
     const currency = await this.getCurrency(dto.currencyId);
@@ -422,7 +496,7 @@ export class MaintenanceService {
       }
     }
 
-    await this.prisma.request.update({ where: { id }, data: { status: nextStatus as any, details } });
+    await this.updateUnchanged(req, { status: nextStatus, details });
     const note = `تصحيح المبلغ: ${before?.amount ?? '—'} ${before?.currency?.code ?? 'بلا عملة'} ← ${dto.amount} ${currency.code}` +
       (dto.notes ? ` — ${dto.notes}` : '');
     await this.addHistory(id, 'AMOUNT_CORRECTED', req.status, nextStatus, userId, note);
@@ -441,14 +515,19 @@ export class MaintenanceService {
         code: 'VALIDATION_ERROR', message: 'الطلب ليس بانتظار تأكيد الاستلام', details: [],
       });
     }
+    if ((req.details as any)?.cashDisbursement?.status === 'CANCELLATION_PENDING') {
+      throw new ConflictException({
+        code: 'DISBURSEMENT_CANCELLATION_PENDING',
+        message: 'طُلب إلغاء أمر الصرف — يُحسم الإلغاء قبل تأكيد الاستلام',
+        details: [],
+      });
+    }
     const details = {
       ...(req.details as any),
       receivedBy: userId,
       receivedAt: new Date().toISOString(),
     };
-    await this.prisma.request.update({
-      where: { id }, data: { status: 'IN_PROGRESS' as any, details },
-    });
+    await this.updateUnchanged(req, { status: 'IN_PROGRESS', details });
     await this.addHistory(id, 'LOGISTICS_RECEIVED', 'PENDING_RECEIPT', 'IN_PROGRESS', userId, 'تم استلام المبلغ');
     return this.getMaintenance(id);
   }

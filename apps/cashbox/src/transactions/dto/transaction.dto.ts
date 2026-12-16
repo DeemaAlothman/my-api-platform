@@ -32,6 +32,13 @@ export class DisbursementDto {
   @IsOptional() @IsString() attachmentUrl?: string;
 }
 
+// صرفُ مبلغ طلب صيانة: المبلغُ والعملةُ من الطلب نفسِه لا من المُرسِل. والصندوقُ
+// يُرسَل حين يكون للمستخدم أكثرُ من واحد، وإلا أُخذ صندوقُه الوحيد.
+export class MaintenanceDisbursementDto {
+  @IsOptional() @IsString() @IsNotEmpty() cashBoxId?: string;
+  @IsOptional() @IsString() notes?: string;
+}
+
 // سببُ الرفض إلزامي: رفضٌ بلا سببٍ لا يُفيد من يُراجعه بعد شهر
 export class RejectDto {
   @IsString() @IsNotEmpty() reason: string;

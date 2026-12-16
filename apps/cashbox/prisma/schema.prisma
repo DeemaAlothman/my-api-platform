@@ -128,6 +128,10 @@ model CashTransaction {
   patientId        String? // مرجع خارجي لخدمة patients — بلا FK
   customerId       String? // مرجع خارجي لخدمة referrals (عملاء المبيعات) — بلا FK
 
+  // طلبُ الصيانة الذي صُرف لأجله — مرجعٌ خارجيٌّ لخدمة requests، بلا FK. وأمرٌ قائمٌ
+  // واحدٌ لكل طلب: فهرسٌ فريدٌ جزئيٌّ في الترحيل 20261216000001 (لا يُعبَّر عنه هنا).
+  maintenanceRequestId String?
+
   createdByUserId String
   createdAt       DateTime @default(now())
 

@@ -172,6 +172,9 @@ export class ApprovalChainService {
     transactionId: string,
     kind: ApprovalKind,
     attempt: number,
+    // خطوةُ المدير التنفيذي تُولَد موقَّعةً حين يكون قد وافق على المبلغ نفسِه في طلب
+    // الصيانة: تُحتسَب موافقتُه باسمه وتاريخها، فلا يُسأل مرتين ولا يَختفي توقيعُه
+    ceoApproval?: { reviewedBy: string; reviewedAt: Date; notes: string },
   ) {
     await tx.cashApprovalStep.createMany({
       data: APPROVAL_CHAIN.map((s) => ({
@@ -181,6 +184,7 @@ export class ApprovalChainService {
         stepOrder: s.stepOrder,
         approverRole: s.approverRole,
         status: 'PENDING' as const,
+        ...(ceoApproval && s.approverRole === 'CEO' ? { ...ceoApproval, status: 'APPROVED' as const } : {}),
       })),
       skipDuplicates: true,
     });
