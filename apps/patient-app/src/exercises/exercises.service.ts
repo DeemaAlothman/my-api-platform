@@ -131,9 +131,12 @@ export class ExercisesService {
       throw e;
     }
 
-    // استبدال ملف سابق مخزّن بـB2 — يُحذف فقط بعد نجاح كل شي فوق
-    if (exercise.mediaStorageKey && exercise.mediaStorageKey !== uploaded.key) {
-      this.storage.deleteFile(exercise.mediaStorageKey).catch(() => {});
+    // استبدال ملف سابق مخزّن بـB2 — يُحذف فقط بعد نجاح كل شي فوق، وإن لم يكن تمرين آخر يستعمله:
+    // تمارين المكتبة الجديدة تشارك فيديو سابقاتها المحذوفة الباقية ببرامج المرضى
+    const oldKey = exercise.mediaStorageKey;
+    if (oldKey && oldKey !== uploaded.key) {
+      const stillUsed = await this.prisma.exercise.count({ where: { mediaStorageKey: oldKey } }).catch(() => 1);
+      if (!stillUsed) this.storage.deleteFile(oldKey).catch(() => {});
     }
 
     return withThumbnailFallback(updated);
