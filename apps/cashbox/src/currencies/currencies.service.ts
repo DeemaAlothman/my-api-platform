@@ -6,6 +6,7 @@ const CURRENCY_SYMBOLS: Record<string, string> = {
   USD: '$',
   EUR: '€',
   SYP: 'ل.س',
+  SYD: 'ل.س', // كودُ الليرة السورية كما هو مسجَّلٌ في الصندوق
   TRY: '₺',
 };
 
