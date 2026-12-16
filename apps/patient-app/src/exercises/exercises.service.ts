@@ -29,6 +29,7 @@ export class ExercisesService {
     if (query.targetRegionId) where.targetRegionId = query.targetRegionId;
     if (query.subTargetRegionId) where.subTargetRegionId = query.subTargetRegionId;
     if (query.goalId) where.goals = { some: { goalId: query.goalId } };
+    if (query.exerciseType) where.exerciseType = query.exerciseType;
     if (query.search) {
       where.OR = [
         { nameAr: { contains: query.search, mode: 'insensitive' } },
@@ -43,6 +44,13 @@ export class ExercisesService {
     const exercise = await this.prisma.exercise.findFirst({ where: { id, deletedAt: null }, include: this.include() });
     if (!exercise) throw new NotFoundException('التمرين غير موجود');
     return withThumbnailFallback(exercise);
+  }
+
+  // يشمل المحذوف: التمرين المحذوف من المكتبة يبقى ببرامج المرضى، فلا ينقطع فيديوه عنهم
+  async findForMedia(id: string) {
+    const exercise = await this.prisma.exercise.findUnique({ where: { id } });
+    if (!exercise) throw new NotFoundException('التمرين غير موجود');
+    return exercise;
   }
 
   async create(dto: CreateExerciseDto, userId: string) {

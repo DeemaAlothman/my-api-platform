@@ -144,6 +144,17 @@ enum MediaType {
   @@schema("patient_app")
 }
 
+enum ExerciseType {
+  ACTIVE
+  ACTIVE_ASSISTED
+  ACTIVE_RESISTED
+  PASSIVE
+  ISOMETRIC
+  ISOTONIC
+
+  @@schema("patient_app")
+}
+
 model Exercise {
   id                  String   @id @default(uuid())
   nameAr              String
@@ -158,6 +169,7 @@ model Exercise {
   subTargetRegionId   String?
   subTargetRegion     SubTargetRegion? @relation(fields: [subTargetRegionId], references: [id])
 
+  exerciseType        ExerciseType?
   mediaType           MediaType
   mediaUrl             String?
   mediaStorageKey      String? // مفتاح الكائن بمزوّد التخزين (Backblaze B2)؛ null = ملف قديم مخزّن محلياً قبل الانتقال

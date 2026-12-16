@@ -76,7 +76,7 @@ export class ExerciseMediaController {
 
   @Get(':id/media')
   async streamMedia(@Param('id') id: string, @Res() res: Response) {
-    const exercise = await this.service.findOne(id);
+    const exercise = await this.service.findForMedia(id);
 
     // ملف مخزّن على B2/CDN — إعادة توجيه بدل proxy عبر الـVPS (يوفّر bandwidth السيرفر تماماً كما طلب الملف)
     if (exercise.mediaStorageKey && exercise.mediaUrl) {

@@ -1,4 +1,5 @@
 import { IsArray, IsBoolean, IsEnum, IsInt, IsOptional, IsString, IsUUID } from 'class-validator';
+import { ExerciseType } from '@prisma/client';
 
 enum MediaTypeDto { VIDEO = 'VIDEO', IMAGE = 'IMAGE', ANIMATION = 'ANIMATION' }
 
@@ -12,6 +13,7 @@ export class CreateExerciseDto {
   @IsUUID() targetRegionId: string;
   @IsOptional() @IsUUID() subTargetRegionId?: string;
 
+  @IsOptional() @IsEnum(ExerciseType) exerciseType?: ExerciseType;
   @IsEnum(MediaTypeDto) mediaType: MediaTypeDto;
   @IsOptional() @IsString() mediaUrl?: string;
   @IsOptional() @IsString() thumbnailUrl?: string;
@@ -42,6 +44,8 @@ export class UpdateExerciseDto {
   @IsOptional() @IsUUID() targetRegionId?: string;
   @IsOptional() @IsUUID() subTargetRegionId?: string;
 
+  // null = إزالة النوع
+  @IsOptional() @IsEnum(ExerciseType) exerciseType?: ExerciseType | null;
   @IsOptional() @IsEnum(MediaTypeDto) mediaType?: MediaTypeDto;
   @IsOptional() @IsString() mediaUrl?: string;
   @IsOptional() @IsString() thumbnailUrl?: string;
@@ -68,5 +72,6 @@ export class ListExercisesQueryDto {
   @IsOptional() @IsUUID() targetRegionId?: string;
   @IsOptional() @IsUUID() subTargetRegionId?: string;
   @IsOptional() @IsUUID() goalId?: string;
+  @IsOptional() @IsEnum(ExerciseType) exerciseType?: ExerciseType;
   @IsOptional() @IsString() search?: string;
 }
