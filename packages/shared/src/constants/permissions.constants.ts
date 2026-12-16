@@ -468,6 +468,10 @@ export const PERMISSIONS = {
     OBSERVATIONS_MANAGE: 'quality.observations.manage', // إضافة/تعديل ملاحظة، متابعة، إغلاق، إعادة فتح
     FILE_AUDITS_READ:    'quality.file_audits.read',    // عرض سجل تدقيق الملفات
     FILE_AUDITS_MANAGE:  'quality.file_audits.manage',  // وضع حالة أو ملاحظة على ملف
+    COMPLAINTS_CREATE:   'quality.complaints.create',   // تسجيل شكوى مريض ورؤية ما سجّله
+    COMPLAINTS_MANAGE:   'quality.complaints.manage',   // خدمة العملاء: رؤية الكل، تواصل، تحويل، إغلاق بعد التبرير
+    COMPLAINTS_REVIEW:   'quality.complaints.review',   // الجودة: رؤية المحوّلة وكتابة ملاحظات
+    COMPLAINTS_CLOSE:    'quality.complaints.close',    // إغلاق شكوى فيها استدعاء — للشخص المخوّل
   },
   WHATSAPP: {
     MANAGE: 'whatsapp.manage', // عرض حالة الاتصال/QR وتسجيل الخروج — super_admin فقط حالياً

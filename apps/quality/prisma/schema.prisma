@@ -235,3 +235,88 @@ model Counter {
   @@map("counters")
   @@schema("quality")
 }
+
+enum ComplaintStatus {
+  NEW
+  RESOLVED
+  REFERRED
+  JUSTIFIED
+  SUMMONED
+  CLOSED
+
+  @@schema("quality")
+}
+
+enum ComplaintEventKind {
+  CREATED
+  CONTACTED
+  REFERRED
+  JUSTIFIED
+  SUMMONED
+  APPOINTMENT
+  RETURNED
+  QUALITY_NOTE
+  CLOSED
+
+  @@schema("quality")
+}
+
+// شكوى مريض. الأسماء تُحفَظ مع المعرّفات كي تبقى الشكوى مقروءة لو تغيّر الأصل.
+model Complaint {
+  id            String   @id @default(uuid())
+  number        String   @unique
+  complaintDate DateTime @db.Date
+  source        String
+  description   String
+
+  // فارغ = شخص غير مسجَّل كمريض، والاسم والهاتف مكتوبان يدوياً
+  patientId     String?
+  patientNumber String?
+  patientName   String
+  patientPhone  String
+
+  departmentId   String?
+  departmentName String?
+  employeeId     String?
+  employeeName   String?
+
+  status        ComplaintStatus @default(NEW)
+  referredAt    DateTime?
+  summonedAt    DateTime?
+  appointmentAt DateTime?
+  closedAt      DateTime?
+  closedBy      String?
+  closedByName  String?
+
+  createdBy     String
+  createdByName String?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  events        ComplaintEvent[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([departmentId])
+  @@index([employeeId])
+  @@index([createdBy])
+  @@map("complaints")
+  @@schema("quality")
+}
+
+// سجل لا يُعدَّل ولا يُحذف: من فعل ماذا ومتى
+model ComplaintEvent {
+  id            String             @id @default(uuid())
+  complaintId   String
+  complaint     Complaint          @relation(fields: [complaintId], references: [id])
+  kind          ComplaintEventKind
+  note          String?
+  // الجهة المعنية كما كانت لحظة التسجيل أو التحويل
+  target        String?
+  createdBy     String
+  createdByName String?
+  createdAt     DateTime           @default(now())
+
+  @@index([complaintId, createdAt])
+  @@map("complaint_events")
+  @@schema("quality")
+}
