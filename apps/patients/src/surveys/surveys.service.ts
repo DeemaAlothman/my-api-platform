@@ -6,6 +6,17 @@ import { SurveySentimentService } from './survey-sentiment.service';
 // سجل المتابعة يُقرأ مع الاستبيان نفسه
 const WITH_FOLLOW_UPS = { followUps: { orderBy: { at: 'asc' as const } } };
 
+interface PodiatryRatings {
+  department: string;
+  insoleComfortRating: number | null;
+  staffExplanationRating: number | null;
+  specialistCareRating: number | null;
+  waitingAreaRating: number | null;
+  waitingDurationRating: number | null;
+  overallCompanyRating: number | null;
+  medicalRecommendationRating: number | null;
+}
+
 @Injectable()
 export class SurveysService {
   constructor(
@@ -152,19 +163,20 @@ export class SurveysService {
   // (insoleComfortRating) + 50% لمتوسط باقي أسئلة استبيان الفيتافوت. حساب عرض فقط — لا
   // يلمس ولا يغيّر أي درجة مخزَّنة. ترجع null لو مش فيتافوت أو ما في insoleComfortRating
   // (مثلاً ANALYSIS_ONLY — السؤال أصلاً ما بينطبق)
-  private computePodiatryWeightedScore(survey: {
-    department: string;
-    insoleComfortRating: number | null;
-    staffExplanationRating: number | null;
-    specialistCareRating: number | null;
-    waitingAreaRating: number | null;
-    waitingDurationRating: number | null;
-    overallCompanyRating: number | null;
-    medicalRecommendationRating: number | null;
-  }): { score: number; percent: number } | null {
-    if (survey.department !== 'PODIATRY' || survey.insoleComfortRating == null) return null;
+  private computePodiatryWeightedScore(survey: PodiatryRatings): { score: number; percent: number } | null {
+    const otherRatings = this.podiatryOtherRatings(survey);
+    if (!otherRatings) return null;
 
-    const otherRatings = [
+    const otherAvg = otherRatings.reduce((s, v) => s + v, 0) / otherRatings.length;
+    const score = 0.5 * survey.insoleComfortRating! + 0.5 * otherAvg;
+    const percent = Math.round((score / 5) * 1000) / 10;
+    return { score: Math.round(score * 100) / 100, percent };
+  }
+
+  /** أسئلةُ فيتافوت عدا راحة الضبان، أو null حين لا تنطبق النسبة المُرجَّحة على الاستبيان. */
+  private podiatryOtherRatings(survey: PodiatryRatings): number[] | null {
+    if (survey.department !== 'PODIATRY' || survey.insoleComfortRating == null) return null;
+    const ratings = [
       survey.staffExplanationRating,
       survey.specialistCareRating,
       survey.waitingAreaRating,
@@ -172,12 +184,43 @@ export class SurveysService {
       survey.overallCompanyRating,
       survey.medicalRecommendationRating,
     ].filter((v): v is number => v != null);
-    if (otherRatings.length === 0) return null;
+    return ratings.length ? ratings : null;
+  }
 
-    const otherAvg = otherRatings.reduce((s, v) => s + v, 0) / otherRatings.length;
-    const score = 0.5 * survey.insoleComfortRating + 0.5 * otherAvg;
-    const percent = Math.round((score / 5) * 1000) / 10;
-    return { score: Math.round(score * 100) / 100, percent };
+  /**
+   * شرطُ «النسبة المعروضة أقل تماماً من N»، على القيمة قبل التقريب.
+   *
+   * المعروضُ هو النسبة المُرجَّحة في فيتافوت حين توجد، والتقييم العام فيما عداها. والمُرجَّحة
+   * تُحسَب عند القراءة ولا عمودَ لها، فتُحدَّد استبياناتُها بمعرِّفاتها داخل الشرط نفسِه —
+   * فيبقى total وتقسيمُ الصفحات صحيحين.
+   */
+  private async displayedPercentBelow(below: number) {
+    const podiatry = await this.prisma.patientSurvey.findMany({
+      where: { department: 'PODIATRY', insoleComfortRating: { not: null } },
+      select: {
+        id: true, department: true, insoleComfortRating: true, staffExplanationRating: true,
+        specialistCareRating: true, waitingAreaRating: true, waitingDurationRating: true,
+        overallCompanyRating: true, medicalRecommendationRating: true,
+      },
+    });
+    const weighted: string[] = [];
+    const weightedBelow: string[] = [];
+    for (const s of podiatry) {
+      const others = this.podiatryOtherRatings(s);
+      if (!others) continue;
+      weighted.push(s.id);
+      // النسبة = 10 × (الراحة + مجموع الباقي ÷ عدده)، مضروبةً بالعدد: أعدادٌ صحيحة بلا خطأ كسور
+      const n = others.length;
+      const sum = others.reduce((a, v) => a + v, 0);
+      if (10 * (s.insoleComfortRating! * n + sum) < below * n) weightedBelow.push(s.id);
+    }
+    return {
+      OR: [
+        { id: { in: weightedBelow } },
+        // (التقييم ÷ 5 × 100) < N ⇔ التقييم < N ÷ 20، والتقييم عدد صحيح
+        { id: { notIn: weighted }, overallCompanyRating: { lt: Math.ceil(below / 20) } },
+      ],
+    };
   }
 
   async create(dto: CreateSurveyDto, userId: string) {
@@ -306,8 +349,7 @@ export class SurveysService {
       if (!(below > 0 && below <= 100)) {
         throw new BadRequestException({ code: 'INVALID_FILTER', message: 'overallPercentBelow يجب أن يكون بين 1 و100' });
       }
-      // (التقييم ÷ 5 × 100) < N ⇔ التقييم < N ÷ 20، والتقييم عدد صحيح
-      where.overallCompanyRating = { lt: Math.ceil(below / 20) };
+      Object.assign(where, await this.displayedPercentBelow(below));
     }
 
     // بحث باسم المريض أو رقمه أو هاتفه. كل كلمة في عبارة البحث يجب أن تُطابق أحد
