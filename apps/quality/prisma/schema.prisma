@@ -58,6 +58,7 @@ enum AuditDepartment {
   PROSTHETICS
   PHYSIO
   ORTHOTICS
+  MEDICAL
 
   @@schema("quality")
 }
@@ -208,6 +209,7 @@ model ObservationFollowUp {
 }
 
 // قرار الجودة على الملف فقط. الملف نفسه يبقى في خدمة قسمه ولا يُكتب عليه شيء.
+// fileId = معرّف الموعد: كل موعد يُدقَّق وحده
 model FileAudit {
   id             String          @id @default(uuid())
   department     AuditDepartment

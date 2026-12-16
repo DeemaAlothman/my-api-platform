@@ -5,6 +5,7 @@ import { DirectoryService } from '../core/directory.service';
 import { PrismaService } from '../core/prisma.service';
 import { lockUser, oneMinuteAgo } from '../core/tx.util';
 import { ObservationsService } from '../observations/observations.service';
+import { APPOINTMENT_TYPES } from './appointment-types';
 import { FileAuditsQueryDto, ReviewFileDto } from './file-audits.dto';
 
 const DEPARTMENT_NAMES: Record<AuditDepartment, string> = {
@@ -12,32 +13,29 @@ const DEPARTMENT_NAMES: Record<AuditDepartment, string> = {
   ORTHOTICS: 'المقومات',
   PHYSIO: 'العلاج الفيزيائي',
   PODIATRY: 'طب الأقدام',
+  MEDICAL: 'الإدارة الطبية',
 };
 
-// القسم يُفعَّل حين تُحدَّد حقوله الإجبارية. الأطراف وحدها تحسب نواقصها اليوم.
-const READY: AuditDepartment[] = ['PROSTHETICS'];
+// المواعيد الأقدم لا تدخل السجل، كي لا يمتلئ بالقديم دفعة واحدة
+const AUDIT_FROM = new Date(process.env.QUALITY_AUDIT_FROM || '2026-12-16T00:00:00+03:00');
 
-const PROSTHETICS_SECTIONS: Record<string, string> = {
-  team: 'الفريق المعالج',
-  general_assessment: 'التقييم العام',
-  upper_assessment: 'تقييم الطرف العلوي',
-  lower_assessment: 'تقييم الطرف السفلي',
-  treatment_program: 'برنامج العلاج',
-  review_program: 'برنامج المراجعة',
-  gait_analysis: 'تحليل المشي',
-  balance_assessment: 'تقييم التوازن',
-  final_evaluation: 'التقييم النهائي',
-};
+// مواعيد لم يحضرها المريض: لا شيء فيها يُدقَّق
+const NOT_ATTENDED = ['CANCELLED', 'NO_SHOW', 'APOLOGIZED', 'RESCHEDULED'];
+
+const DEPT_PHYSIO = '8893e27d-3581-42b6-8111-0fb743ca2403';
+const DEPT_MEDICAL = 'dd6fe59f-6b38-44b7-8e13-4df9f6a69701';
 
 interface FileRow {
   fileId: string;
-  fileNumber: string;
-  patientId: string;
+  fileNumber: string | null;
+  patientId: string | null;
   patientName: string | null;
-  caseStatus: string;
-  amputationType: string[];
-  stillMissing: boolean;
-  missingFields: Array<{ section: string; field: string }> | null;
+  caseId: string | null;
+  department: AuditDepartment;
+  appointmentType: string;
+  appointmentStatus: string;
+  appointmentAt: Date;
+  practitionerName: string | null;
   createdAt: Date;
   auditId: string | null;
   status: string | null;
@@ -46,12 +44,8 @@ interface FileRow {
   reviewedAt: Date | null;
 }
 
-export function missingReason(missing: FileRow['missingFields']): string | null {
-  if (!missing?.length) return null;
-  const counts = new Map<string, number>();
-  for (const m of missing) counts.set(m.section, (counts.get(m.section) ?? 0) + 1);
-  return 'حقول ناقصة: ' + [...counts].map(([s, n]) => `${PROSTHETICS_SECTIONS[s] ?? s} (${n})`).join('، ');
-}
+const typeName = (type: string) => APPOINTMENT_TYPES[type] ?? type;
+const damascusDay = (d: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Damascus' }).format(d);
 
 @Injectable()
 export class FileAuditsService {
@@ -63,37 +57,36 @@ export class FileAuditsService {
 
   departments() {
     return (Object.keys(DEPARTMENT_NAMES) as AuditDepartment[]).map((code) => ({
-      code, nameAr: DEPARTMENT_NAMES[code], isReady: READY.includes(code),
+      code, nameAr: DEPARTMENT_NAMES[code], isReady: true,
     }));
   }
 
   async list(q: FileAuditsQueryDto) {
-    this.assertReady(q.department);
-    const created = dateRange(q.from, q.to);
+    const range = dateRange(q.from, q.to);
     const term = q.search && `%${q.search.replace(/\s+/g, ' ')}%`;
-    // الملف الذي راجعته الجودة يبقى ظاهراً بعد اكتماله، فلا يختفي أثر المراجعة
-    const filters: Prisma.Sql[] = [Prisma.sql`c."deletedAt" IS NULL AND (c."hasMissingFields" OR a.id IS NOT NULL)`];
-    if (created?.gte) filters.push(Prisma.sql`c."createdAt" >= ${created.gte}`);
-    if (created?.lt) filters.push(Prisma.sql`c."createdAt" < ${created.lt}`);
-    if (q.status === 'NOT_REVIEWED') filters.push(Prisma.sql`a.id IS NULL`);
-    else if (q.status) filters.push(Prisma.sql`a.status::text = ${q.status}`);
-    if (term) {
-      filters.push(Prisma.sql`(c."caseNumber" ILIKE ${term}
-        OR regexp_replace(p."firstName" || ' ' || p."lastName", '\\s+', ' ', 'g') ILIKE ${term})`);
-    }
+    // ما راجعته الجودة يبقى ظاهراً ولو تغيّرت حالة الموعد، فلا يختفي أثر المراجعة
+    const filters: Prisma.Sql[] = [Prisma.sql`(x."auditId" IS NOT NULL OR (
+      x."appointmentAt" >= ${AUDIT_FROM} AND x."appointmentAt" <= ${new Date()}
+      AND x."appointmentStatus" <> ALL(${NOT_ATTENDED}::text[])))`];
+    if (q.department) filters.push(Prisma.sql`x.department = ${q.department}`);
+    if (q.appointmentType) filters.push(Prisma.sql`x."appointmentType" = ${q.appointmentType}`);
+    if (range?.gte) filters.push(Prisma.sql`x."appointmentAt" >= ${range.gte}`);
+    if (range?.lt) filters.push(Prisma.sql`x."appointmentAt" < ${range.lt}`);
+    if (q.status === 'NOT_REVIEWED') filters.push(Prisma.sql`x."auditId" IS NULL`);
+    else if (q.status) filters.push(Prisma.sql`x.status = ${q.status}`);
+    if (term) filters.push(Prisma.sql`(x."fileNumber" ILIKE ${term} OR x."patientName" ILIKE ${term})`);
     const where = Prisma.join(filters, ' AND ');
     const [rows, totals] = await Promise.all([
       this.prisma.$queryRaw<FileRow[]>`
-        ${this.prostheticsSelect()} WHERE ${where}
-        ORDER BY c."createdAt" DESC, c.id LIMIT ${q.limit} OFFSET ${(q.page - 1) * q.limit}`,
+        SELECT * FROM (${this.appointmentFiles()}) x WHERE ${where}
+        ORDER BY x."appointmentAt" DESC, x."fileId" LIMIT ${q.limit} OFFSET ${(q.page - 1) * q.limit}`,
       this.prisma.$queryRaw<Array<{ total: number }>>`
-        SELECT count(*)::int AS total ${this.prostheticsFrom()} WHERE ${where}`,
+        SELECT count(*)::int AS total FROM (${this.appointmentFiles()}) x WHERE ${where}`,
     ]);
     return paged(rows.map((r) => this.present(r)), totals[0].total, q);
   }
 
-  async review(department: AuditDepartment, fileId: string, dto: ReviewFileDto, user: any) {
-    this.assertReady(department);
+  async review(fileId: string, dto: ReviewFileDto, user: any) {
     if (dto.status === 'NOTE' && !dto.note) {
       throw new BadRequestException({ code: 'NOTE_REQUIRED', message: 'اكتب الملاحظة' });
     }
@@ -101,12 +94,13 @@ export class FileAuditsService {
       throw new BadRequestException({ code: 'NOTE_REQUIRED', message: 'المسؤول يخصّ الملاحظة، ولا ملاحظة مكتوبة' });
     }
     const file = await this.findFile(fileId);
+    const { department } = file;
     const reviewedByName = await this.directory.nameOfUser(user);
     const observation = dto.note
       ? await this.observations.prepare({
           source: 'FILE_AUDIT',
           sectionCode: department,
-          description: `${file.patientName ?? 'مريض'} (${file.fileNumber}): ${dto.note}`,
+          description: `${file.patientName ?? 'مريض'} (${[file.fileNumber, typeName(file.appointmentType), damascusDay(file.appointmentAt)].filter(Boolean).join('، ')}): ${dto.note}`,
           responsibleEmployeeId: dto.responsibleEmployeeId,
         })
       : null;
@@ -139,11 +133,10 @@ export class FileAuditsService {
       }
       await this.observations.insert(tx, { ...observation, fileAuditId: audit.id }, user.userId, reviewedByName);
     });
-    return this.findOne(department, fileId);
+    return this.findOne(fileId);
   }
 
-  async findOne(department: AuditDepartment, fileId: string) {
-    this.assertReady(department);
+  async findOne(fileId: string) {
     const file = await this.findFile(fileId);
     const observations = file.auditId
       ? await this.prisma.observation.findMany({
@@ -155,47 +148,57 @@ export class FileAuditsService {
     return { ...this.present(file), observations };
   }
 
-  private assertReady(department: AuditDepartment) {
-    if (!READY.includes(department)) {
-      throw new BadRequestException({
-        code: 'DEPARTMENT_NOT_READY', message: `لم تُحدَّد الحقول الإجبارية لقسم ${DEPARTMENT_NAMES[department]} بعد`,
-      });
-    }
-  }
-
   private async findFile(fileId: string) {
-    const rows = await this.prisma.$queryRaw<FileRow[]>`
-      ${this.prostheticsSelect()} WHERE c.id = ${fileId} AND c."deletedAt" IS NULL`;
-    if (!rows[0]) throw new NotFoundException({ code: 'FILE_NOT_FOUND', message: 'الملف غير موجود' });
+    const rows = await this.prisma.$queryRaw<FileRow[]>`${this.appointmentFiles(fileId)}`;
+    if (!rows[0]) throw new NotFoundException({ code: 'FILE_NOT_FOUND', message: 'الموعد غير موجود' });
     return rows[0];
   }
 
   private present(r: FileRow) {
     return {
       ...r,
-      department: 'PROSTHETICS' as const,
-      departmentName: DEPARTMENT_NAMES.PROSTHETICS,
-      missingFields: r.missingFields ?? [],
-      reason: missingReason(r.missingFields),
+      departmentName: DEPARTMENT_NAMES[r.department],
+      appointmentTypeName: typeName(r.appointmentType),
+      reason: typeName(r.appointmentType),
     };
   }
 
-  // قراءة فقط من مخططي الأطراف والمرضى
-  private prostheticsFrom() {
+  // قراءة فقط من مخططات المواعيد والمرضى والموظفين.
+  // الأطراف وطب الأقدام قسم واحد بالنظام، فيُفصلان بملف الموعد ثم بنوعه. وما رُوجع يثبت على قسمه وقت المراجعة.
+  private appointmentFiles(id?: string) {
     return Prisma.sql`
-      FROM clinic_prosthetics.prosthetics_cases c
-      LEFT JOIN clinic_patients.patients p ON p.id = c."patientId"
-      LEFT JOIN quality.file_audits a ON a."fileId" = c.id AND a.department = 'PROSTHETICS'`;
-  }
-
-  private prostheticsSelect() {
-    return Prisma.sql`
-      SELECT c.id AS "fileId", c."caseNumber" AS "fileNumber", c."patientId",
-             trim(regexp_replace(p."firstName" || ' ' || p."lastName", '\\s+', ' ', 'g')) AS "patientName",
-             c.status::text AS "caseStatus", c."amputationType"::text[] AS "amputationType",
-             c."hasMissingFields" AS "stillMissing", c."missingFields", c."createdAt",
-             a.id AS "auditId", a.status::text AS status, a.note,
-             a."reviewedByName", a."updatedAt" AS "reviewedAt"
-      ${this.prostheticsFrom()}`;
+      SELECT a.id AS "fileId",
+             p."patientNumber" AS "fileNumber",
+             a."patientId",
+             trim(regexp_replace(COALESCE(p."firstName" || ' ' || p."lastName", a."patientName"), '\\s+', ' ', 'g')) AS "patientName",
+             a."caseId",
+             COALESCE(f.department::text, CASE
+               WHEN a."appointmentType"::text = 'ORTHOTICS' THEN 'ORTHOTICS'
+               WHEN a."caseType"::text = 'PROSTHETICS' THEN 'PROSTHETICS'
+               WHEN a."caseType"::text = 'PHYSIO' OR a."departmentId" = ${DEPT_PHYSIO}
+                 OR a."appointmentType"::text IN ('SESSION', 'ASSESSMENT', 'FOLLOW_UP') THEN 'PHYSIO'
+               WHEN a."appointmentType"::text IN ('ANALYSIS', 'INSTALLATION', 'FOOT_ANALYSIS_EXAMINATION') THEN 'PODIATRY'
+               WHEN a."appointmentType"::text = 'LIMB_PATIENT_EXAMINATION' THEN 'PROSTHETICS'
+               WHEN a."appointmentType"::text = 'ORTHOPEDIC_EXAMINATION' OR a."departmentId" = ${DEPT_MEDICAL} THEN 'MEDICAL'
+               WHEN a."appointmentType"::text = 'REVIEW'
+                 AND EXISTS (SELECT 1 FROM clinic_podiatry.podiatry_receptions r WHERE r."patientId" = a."patientId")
+                 AND NOT EXISTS (SELECT 1 FROM clinic_prosthetics.prosthetics_cases c
+                                 WHERE c."patientId" = a."patientId" AND c."deletedAt" IS NULL) THEN 'PODIATRY'
+               ELSE 'PROSTHETICS' END) AS department,
+             a."appointmentType"::text AS "appointmentType",
+             a.status::text AS "appointmentStatus",
+             a."startTime" AS "appointmentAt",
+             (SELECT string_agg(trim(regexp_replace(e."firstNameAr" || ' ' || e."lastNameAr", '\\s+', ' ', 'g')), '، ')
+              FROM users.employees e
+              WHERE e."userId" = ANY(CASE WHEN cardinality(a."therapistIds") > 0 THEN a."therapistIds"
+                                          ELSE ARRAY[COALESCE(a."physiotherapistId", a."practitionerId")] END)
+             ) AS "practitionerName",
+             a."createdAt",
+             f.id AS "auditId", f.status::text AS status, f.note,
+             f."reviewedByName", f."updatedAt" AS "reviewedAt"
+      FROM clinic_appointments.appointments a
+      LEFT JOIN clinic_patients.patients p ON p.id = a."patientId"
+      LEFT JOIN quality.file_audits f ON f."fileId" = a.id
+      ${id ? Prisma.sql`WHERE a.id = ${id}` : Prisma.empty}`;
   }
 }

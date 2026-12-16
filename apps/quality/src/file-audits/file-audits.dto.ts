@@ -1,10 +1,13 @@
 import { AuditDepartment, FileAuditStatus } from '@prisma/client';
 import { IsEnum, IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { PageQueryDto, TrimToUndefined } from '../core/dto';
+import { APPOINTMENT_TYPES } from './appointment-types';
 
 export class FileAuditsQueryDto extends PageQueryDto {
-  @IsEnum(AuditDepartment) department: AuditDepartment;
-  // NOT_REVIEWED = ملف ناقص لم تضع الجودة عليه حالة بعد
+  // بدونه كل الأقسام
+  @TrimToUndefined() @IsOptional() @IsEnum(AuditDepartment) department?: AuditDepartment;
+  @TrimToUndefined() @IsOptional() @IsIn(Object.keys(APPOINTMENT_TYPES)) appointmentType?: string;
+  // NOT_REVIEWED = موعد لم تضع الجودة عليه حالة بعد
   @TrimToUndefined() @IsOptional() @IsIn(['NOT_REVIEWED', ...Object.values(FileAuditStatus)]) status?: string;
 }
 
