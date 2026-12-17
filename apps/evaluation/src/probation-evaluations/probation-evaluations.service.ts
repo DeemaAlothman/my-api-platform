@@ -565,74 +565,53 @@ export class ProbationEvaluationsService {
     const newRecommendation = (dto.recommendation ?? evaluation.finalRecommendation) as any;
     const newRating = dto.overallRating ?? evaluation.overallRating;
 
-    if (evaluation.meetingConfirmedAt) {
-      // المسار الجديد: الاجتماع تم مسبقاً → يُغلق التقييم مباشرة بعد قرار CEO
-      const completedAt = new Date();
-      await this.recomputeScores(id);
-      await this.prisma.probationEvaluation.update({
-        where: { id },
-        data: {
-          status: 'COMPLETED',
-          ceoId: performedBy,
-          finalRecommendation: newRecommendation,
-          overallRating: newRating,
-          employeeAcknowledged: true,
-          employeeAcknowledgedAt: completedAt,
-        },
-      });
+    // قرار المدير التنفيذي هو الخطوة الأخيرة: الاجتماع يسبقه دائماً (أو يتخطّاه HR)، فيُغلق التقييم هنا.
+    // لا نعتمد على meetingConfirmedAt لأن skip-meeting يفرّغه، وكان ذلك يعيد التقييم لجدولة الاجتماع بلا نهاية.
+    const completedAt = new Date();
+    await this.recomputeScores(id);
+    await this.prisma.probationEvaluation.update({
+      where: { id },
+      data: {
+        status: 'COMPLETED',
+        ceoId: performedBy,
+        finalRecommendation: newRecommendation,
+        overallRating: newRating,
+        employeeAcknowledged: true,
+        employeeAcknowledgedAt: completedAt,
+      },
+    });
 
-      // إشعار الموظف
-      const empUserId = await this.resolveEmployeeUserId(evaluation.employeeId);
-      if (empUserId) {
-        await this.sendNotification(empUserId, 'EVALUATION_ASSIGNED',
-          'اكتمل تقييم فترة تجربتك',
-          'Your Probation Evaluation is Completed',
-          'اعتمد المدير التنفيذي تقييم فترة تجربتك — تم إغلاق التقييم بشكل رسمي',
-          'The CEO approved your probation evaluation — it has been officially completed',
-          { evaluationId: id });
-      }
-
-      // إشعار HR
-      await this.notifyHr('PROBATION_REMINDER',
-        'اكتمل تقييم فترة تجربة بعد اعتماد CEO',
-        'Probation Evaluation Completed After CEO Approval',
-        'اعتمد المدير التنفيذي التقييم وأُغلق بشكل نهائي',
-        'The CEO approved the evaluation and it has been finalized',
+    // إشعار الموظف
+    const empUserId = await this.resolveEmployeeUserId(evaluation.employeeId);
+    if (empUserId) {
+      await this.sendNotification(empUserId, 'EVALUATION_ASSIGNED',
+        'اكتمل تقييم فترة تجربتك',
+        'Your Probation Evaluation is Completed',
+        'اعتمد المدير التنفيذي تقييم فترة تجربتك — تم إغلاق التقييم بشكل رسمي',
+        'The CEO approved your probation evaluation — it has been officially completed',
         { evaluationId: id });
-
-      if (evaluation.finalRecommendation && evaluation.employeeId) {
-        const usersUrl = process.env.USERS_SERVICE_URL || 'http://users:4002';
-        this.http.post(`${usersUrl}/api/v1/employees/internal/probation-result`, {
-          employeeId: evaluation.employeeId,
-          result: newRecommendation,
-          completedAt: completedAt.toISOString(),
-        }).subscribe({
-          error: (err) => console.error(`[ProbationEval] فشل تحديث سجل الموظف: ${err?.message}`),
-        });
-      }
-
-      await this.logHistory(id, 'CEO_DECIDE', performedBy, dto.notes ?? 'أصدر الرئيس التنفيذي قراره — تم إغلاق التقييم نهائياً');
-    } else {
-      // المسار القديم: الاجتماع لم يتم بعد → جدولة الاجتماع
-      await this.prisma.probationEvaluation.update({
-        where: { id },
-        data: {
-          status: 'PENDING_MEETING_SCHEDULE',
-          ceoId: performedBy,
-          finalRecommendation: newRecommendation,
-          overallRating: newRating,
-        },
-      });
-
-      await this.notifyHr('PROBATION_REMINDER',
-        'يلزم تحديد موعد اجتماع تقييم فترة التجربة',
-        'Probation Meeting Needs Scheduling',
-        'صدر قرار التقييم — يرجى تحديد موعد اجتماع لمراجعته',
-        'The evaluation decision has been issued — please schedule the review meeting',
-        { evaluationId: id });
-
-      await this.logHistory(id, 'CEO_DECIDE', performedBy, dto.notes ?? 'أصدر الرئيس التنفيذي قراره — في انتظار جدولة الاجتماع');
     }
+
+    // إشعار HR
+    await this.notifyHr('PROBATION_REMINDER',
+      'اكتمل تقييم فترة تجربة بعد اعتماد CEO',
+      'Probation Evaluation Completed After CEO Approval',
+      'اعتمد المدير التنفيذي التقييم وأُغلق بشكل نهائي',
+      'The CEO approved the evaluation and it has been finalized',
+      { evaluationId: id });
+
+    if (newRecommendation && evaluation.employeeId) {
+      const usersUrl = process.env.USERS_SERVICE_URL || 'http://users:4002';
+      this.http.post(`${usersUrl}/api/v1/employees/internal/probation-result`, {
+        employeeId: evaluation.employeeId,
+        result: newRecommendation,
+        completedAt: completedAt.toISOString(),
+      }).subscribe({
+        error: (err) => console.error(`[ProbationEval] فشل تحديث سجل الموظف: ${err?.message}`),
+      });
+    }
+
+    await this.logHistory(id, 'CEO_DECIDE', performedBy, dto.notes ?? 'أصدر الرئيس التنفيذي قراره — تم إغلاق التقييم نهائياً');
 
     return this.findOne(id);
   }
