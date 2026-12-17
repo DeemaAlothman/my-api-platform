@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, NotFoundException, Param, Post, Put, Query, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Delete, Get, NotFoundException, Param, Post, Put, Query, Res, UploadedFile, UseFilters, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { createReadStream, existsSync } from 'fs';
@@ -10,7 +10,7 @@ import { PERMISSIONS } from '@shared/constants/permissions.constants';
 import { User } from '@shared/auth/decorators/current-user.decorator';
 import { ExercisesService } from './exercises.service';
 import { CreateExerciseDto, UpdateExerciseDto, ListExercisesQueryDto } from './dto/exercise.dto';
-import { exerciseMediaMulterOptions } from './exercise-media.config';
+import { exerciseMediaMulterOptions, FileTooLargeFilter } from './exercise-media.config';
 
 const READ_PERMS = [
   PERMISSIONS.CLINIC_PATIENT_APP.EXERCISE_LIBRARY_MANAGE,
@@ -52,9 +52,10 @@ export class ExercisesController {
     return this.service.remove(id, user.userId);
   }
 
-  // رفع فيديو/صورة التمرين — يُرفع مباشرة لـBackblaze B2 (بدون حفظ مؤقت على قرص السيرفر)
+  // رفع فيديو/صورة التمرين — ملف مؤقت على القرص ثم Backblaze B2 على أجزاء، ويُحذف المؤقت دائماً
   @Post(':id/media')
   @Permission(PERMISSIONS.CLINIC_PATIENT_APP.EXERCISE_LIBRARY_MANAGE)
+  @UseFilters(FileTooLargeFilter)
   @UseInterceptors(FileInterceptor('file', exerciseMediaMulterOptions))
   uploadMedia(@Param('id') id: string, @UploadedFile() file: Express.Multer.File, @User() user: any) {
     return this.service.uploadMedia(id, file, user.userId);

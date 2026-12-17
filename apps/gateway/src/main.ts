@@ -1,6 +1,7 @@
 import { NestFactory } from '@nestjs/core';
 import { RequestMethod } from '@nestjs/common';
 import { AppModule } from './app.module';
+import { LONG_UPLOAD_TIMEOUT_MS } from './proxy/proxy.service';
 import { GlobalExceptionFilter } from './common/filters/http-exception.filter';
 import { ResponseInterceptor } from './common/interceptors/response.interceptor';
 import helmet from 'helmet';
@@ -151,6 +152,8 @@ async function bootstrap() {
   await app.listen(port);
   const UPLOAD_TIMEOUT_MS = parseInt(process.env.UPLOAD_TIMEOUT_MS || '300000', 10);
   app.getHttpServer().setTimeout(UPLOAD_TIMEOUT_MS);
+  // مهلة استلام الطلب كاملاً (افتراضي Node خمس دقائق) لا تُضبط لكل مسار، فهي بسقف أطول رفع مسموح
+  app.getHttpServer().requestTimeout = LONG_UPLOAD_TIMEOUT_MS;
   console.log(`Gateway running on port ${port}`);
 }
 bootstrap();

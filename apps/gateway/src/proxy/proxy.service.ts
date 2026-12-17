@@ -4,6 +4,12 @@ import { Request, Response } from 'express';
 import { firstValueFrom } from 'rxjs';
 import * as dns from 'dns';
 
+// رفع وسائط التمارين وحده: فيديو حتى 500MB على إنترنت بطيء. بقية الرفع على حدودها المعتادة.
+const EXERCISE_MEDIA_PATH = /^\/api\/v1\/patient-app\/exercises\/[^/]+\/media\/?$/;
+const EXERCISE_MEDIA_MAX_MB = 500;
+const MULTIPART_OVERHEAD = 1024 * 1024; // ترويسات multipart فوق حجم الملف نفسه
+export const LONG_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+
 interface ServiceConfig {
   url: string;
   prefix: string;
@@ -179,6 +185,19 @@ export class ProxyService {
       const reqContentType = req.headers['content-type'] || '';
       console.log('[ProxyService] content-type:', reqContentType);
       if (reqContentType.includes('multipart/form-data')) {
+        const isExerciseMedia = req.method === 'POST' && EXERCISE_MEDIA_PATH.test(rawPath);
+        if (isExerciseMedia) {
+          if (Number(req.headers['content-length']) > EXERCISE_MEDIA_MAX_MB * 1024 * 1024 + MULTIPART_OVERHEAD) {
+            req.resume(); // نستهلك الباقي حتى تصل الرسالة للمتصفح بدل انقطاع الاتصال
+            return res.status(413).json({
+              success: false,
+              code: 'FILE_TOO_LARGE',
+              message: `حجم الملف أكبر من الحد المسموح (${EXERCISE_MEDIA_MAX_MB} ميغابايت)`,
+              details: { maxMb: EXERCISE_MEDIA_MAX_MB },
+            });
+          }
+          req.setTimeout(LONG_UPLOAD_TIMEOUT_MS);
+        }
         return new Promise<void>((resolve, reject) => {
           const urlObj = new URL(targetUrl);
           const queryString = new URLSearchParams(req.query as any).toString();
@@ -192,7 +211,7 @@ export class ProxyService {
               path,
               method: req.method,
               headers: { ...headers, 'content-type': req.headers['content-type'] },
-              timeout: parseInt(process.env.UPLOAD_TIMEOUT_MS || '300000', 10),
+              timeout: isExerciseMedia ? LONG_UPLOAD_TIMEOUT_MS : parseInt(process.env.UPLOAD_TIMEOUT_MS || '300000', 10),
             },
             (proxyRes: any) => {
               res.status(proxyRes.statusCode);

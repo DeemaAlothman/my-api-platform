@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { CreateExerciseDto, UpdateExerciseDto, ListExercisesQueryDto } from './dto/exercise.dto';
 import { join, extname } from 'path';
+import { unlink } from 'fs/promises';
 import { randomUUID } from 'crypto';
 import { FILE_STORAGE_ROOT } from './exercise-media.config';
 import { withThumbnailFallback } from '../common/exercise-thumbnail.util';
@@ -98,6 +99,15 @@ export class ExercisesService {
   // رفع ملف الوسائط (فيديو/صورة) للتمرين — يُخزَّن على Backblaze B2 (S3-compatible) عبر StorageService.
   // ترتيب الخطوات مقصود: رفع أولاً → تحديث DB → حذف القديم فقط بعد نجاح كل شي (صفر خطر فقدان وسائط).
   async uploadMedia(id: string, file: Express.Multer.File, userId: string) {
+    if (!file) throw new BadRequestException({ code: 'FILE_REQUIRED', message: 'لم يصل أي ملف — الحقل المطلوب اسمه file' });
+    try {
+      return await this.storeMedia(id, file, userId);
+    } finally {
+      await unlink(file.path).catch(() => {}); // الملف المؤقت فقط
+    }
+  }
+
+  private async storeMedia(id: string, file: Express.Multer.File, userId: string) {
     const exercise = await this.findOne(id);
 
     if (!this.storage.isConfigured()) {
@@ -107,7 +117,7 @@ export class ExercisesService {
     const mediaType = file.mimetype.startsWith('video/') ? 'VIDEO' : 'IMAGE';
     const ext = extname(file.originalname) || (mediaType === 'VIDEO' ? '.mp4' : '.jpg');
     const uploaded = await this.storage.uploadFile({
-      buffer: file.buffer,
+      filePath: file.path,
       fileName: `${randomUUID()}${ext}`,
       contentType: file.mimetype,
       folder: `patient-app/exercises/${id}/media`,
