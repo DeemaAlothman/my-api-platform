@@ -84,7 +84,9 @@ export class ApprovalService {
 
         const isSubmitterDM = mgrEmpId !== null && mgrEmpId === submitterCtx.employeeId;
         const isSubmitterHR = await this.resolver.hasPermission(submitterCtx.userId, 'requests:hr-approve');
-        const isDMAlsoHR    = mgrUserId ? await this.resolver.hasPermission(mgrUserId, 'requests:hr-approve') : false;
+        const isDMCeo       = mgrUserId ? await this.resolver.hasPermission(mgrUserId, 'requests:ceo-approve') : false;
+        // التنفيذي لا يُعدّ HR ولو حمل صلاحيتها: خطوة HR لا تُقبل منه أصلاً (انظر ApprovalResolverService.canApprove)
+        const isDMAlsoHR    = mgrUserId && !isDMCeo ? await this.resolver.hasPermission(mgrUserId, 'requests:hr-approve') : false;
 
         if (isSubmitterDM) {
           // المقدِّم هو المدير المباشر → تخطي خطوته
@@ -99,6 +101,12 @@ export class ApprovalService {
         } else if (isDMAlsoHR) {
           // المقدِّم ليس DM ولا HR، لكن الـ DM والـ HR شخص واحد → دمج إلى خطوة HR واحدة
           workflows = workflows.filter(w => w.approverRole !== 'DIRECT_MANAGER');
+        }
+
+        // مدير الموظف المستهدف هو نفسه التنفيذي → يوافق مرة واحدة كمدير مباشر ثم HR، كباقي الأنواع.
+        // مشروط ببقاء خطوة المدير المباشر حتى لا يخلو الطلب من موافقته.
+        if (isDMCeo && workflows.some(w => w.approverRole === 'DIRECT_MANAGER')) {
+          workflows = workflows.filter(w => w.approverRole !== 'CEO');
         }
 
         workflows = workflows.map((w, i) => ({ ...w, stepOrder: i + 1 }));
