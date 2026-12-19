@@ -38,6 +38,18 @@ export class LeaveBalancesController {
     return this.leaveBalancesService.findByEmployee(employeeId, yearNum);
   }
 
+  // أرصدة المرؤوسين المباشرين للمستخدم الحالي — المدير مفروض من التوكن، ومن ليس مديراً ترجع له قائمة فارغة
+  @Get('my-team')
+  @Permission('leave_balances:read')
+  findMyTeam(
+    @EmployeeId() managerEmployeeId: string,
+    @Query('year') year?: string,
+    @Query('search') search?: string,
+  ) {
+    const yearNum = year ? parseInt(year, 10) : undefined;
+    return this.leaveBalancesService.findByManager(managerEmployeeId, yearNum, search);
+  }
+
   // الحصول على رصيد موظف معين (HR فقط)
   @Get('employee/:employeeId')
   @Permission('leave_balances:read_all')

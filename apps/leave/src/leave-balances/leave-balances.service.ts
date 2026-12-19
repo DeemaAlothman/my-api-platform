@@ -132,6 +132,64 @@ export class LeaveBalancesService {
     return result;
   }
 
+  // أرصدة المرؤوسين المباشرين لمدير — تُبنى على findByEmployee لتطابق ما يراه الموظف وHR
+  async findByManager(managerEmployeeId: string | undefined, year?: number, search?: string) {
+    if (!managerEmployeeId) return [];
+
+    const term = search?.trim().replace(/\s+/g, ' ') || null;
+    const team = await this.prisma.$queryRaw<Array<{
+      id: string; employeeNumber: string;
+      firstNameAr: string; lastNameAr: string; firstNameEn: string | null; lastNameEn: string | null;
+      jobTitleAr: string | null; workType: string | null;
+    }>>`
+      SELECT e.id, e."employeeNumber", e."firstNameAr", e."lastNameAr", e."firstNameEn", e."lastNameEn",
+             jt."nameAr" AS "jobTitleAr", e."workType"::text AS "workType"
+      FROM users.employees e
+      LEFT JOIN users.job_titles jt ON jt.id = e."jobTitleId"
+      WHERE e."managerId" = ${managerEmployeeId}
+        AND e.id <> ${managerEmployeeId}
+        AND e."deletedAt" IS NULL
+        AND e."employmentStatus"::text NOT IN ('INACTIVE', 'TERMINATED')
+        AND (${term}::text IS NULL
+          OR position(lower(${term}::text) IN lower(regexp_replace(
+               concat_ws(' ', e."firstNameAr", e."lastNameAr", e."firstNameEn", e."lastNameEn", e."employeeNumber"),
+               '\\s+', ' ', 'g'))) > 0)
+      ORDER BY e."firstNameAr", e."lastNameAr"
+    `;
+
+    const result = [];
+    for (const { workType, ...employee } of team) {
+      const balances = await this.findByEmployee(employee.id, year);
+      result.push({
+        employee,
+        paidLeaveEntitled: !LeaveBalancesService.UNPAID_ONLY_WORK_TYPES.includes(workType ?? ''),
+        balances: balances.map((b: any) => {
+          const isHourly = b.leaveType?.code === 'HOURLY';
+          return {
+            id: b.id,
+            year: b.year,
+            leaveType: {
+              id: b.leaveTypeId,
+              code: b.leaveType?.code ?? null,
+              nameAr: b.leaveType?.nameAr ?? null,
+              nameEn: b.leaveType?.nameEn ?? null,
+              color: b.leaveType?.color ?? null,
+              isUnlimited: b.leaveType?.isUnlimited ?? false,
+            },
+            // الساعية رصيدها شهري بالساعات (الشهر الجاري)، وما سواها سنوي بالأيام
+            unit: isHourly ? 'HOURS' : 'DAYS',
+            total: isHourly ? Number(b.leaveType?.maxHoursPerMonth ?? 2) : b.totalDays,
+            used: isHourly ? b.usedHours : b.usedDays,
+            pending: isHourly ? b.pendingHours : b.pendingDays,
+            remaining: isHourly ? b.remainingHours : b.remainingDays,
+            carriedOver: b.carriedOverDays,
+          };
+        }),
+      });
+    }
+    return result;
+  }
+
   // ملخص الإجازة السنوية لموظف معين بسنة محددة: المستحق مقابل المأخوذ
   async getAnnualSummary(employeeId: string, year?: number) {
     const currentYear = year || new Date().getFullYear();
