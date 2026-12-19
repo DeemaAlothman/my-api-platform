@@ -317,17 +317,35 @@ export class PurchasingService {
     return this.attachBaseCurrencyTotals(updated);
   }
 
+  // مَن يُبلَّغ بعملٍ ماليٍّ على الفاتورة (تسعير، قرار إلغاء): أصحاب requests:cfo-approve
+  // ما عدا المدير التنفيذي. دورُه يحمل الصلاحيةَ نفسَها فكان يصله كلُّ تسعيرٍ وليس من عمله.
+  // وإن لم يبقَ أحدٌ بعد الاستثناء يُبلَّغ الجميع كالسابق، فلا تضيع فاتورةٌ بلا مَن يعلم بها.
+  private async financialApprovers(): Promise<Array<{ userId: string }>> {
+    const rows = await this.prisma.$queryRaw<Array<{ userId: string; isCeo: boolean }>>`
+      SELECT u.id as "userId", EXISTS (
+        SELECT 1
+        FROM users.user_roles ur2
+        JOIN users.role_permissions rp2 ON rp2."roleId" = ur2."roleId"
+        JOIN users.permissions p2 ON p2.id = rp2."permissionId"
+        WHERE ur2."userId" = u.id AND p2.name = 'requests:ceo-approve'
+      ) as "isCeo"
+      FROM users.users u
+      WHERE u.status = 'ACTIVE' AND EXISTS (
+        SELECT 1
+        FROM users.user_roles ur
+        JOIN users.role_permissions rp ON rp."roleId" = ur."roleId"
+        JOIN users.permissions p ON p.id = rp."permissionId"
+        WHERE ur."userId" = u.id AND p.name = 'requests:cfo-approve'
+      )
+    `;
+    const withoutCeo = rows.filter((r) => !r.isCeo);
+    return withoutCeo.length > 0 ? withoutCeo : rows;
+  }
+
   // إشعار المدير المالي (صلاحية requests:cfo-approve) بفاتورة جديدة بانتظار التسعير والاعتماد
   private async notifyCfoPendingPricing(invoice: { id: string; documentNo: string }) {
     try {
-      const cfoUsers = await this.prisma.$queryRaw<Array<{ userId: string }>>`
-        SELECT DISTINCT u.id as "userId"
-        FROM users.users u
-        JOIN users.user_roles ur ON ur."userId" = u.id
-        JOIN users.role_permissions rp ON rp."roleId" = ur."roleId"
-        JOIN users.permissions p ON p.id = rp."permissionId"
-        WHERE p.name = 'requests:cfo-approve' AND u.status = 'ACTIVE'
-      `;
+      const cfoUsers = await this.financialApprovers();
       for (const { userId } of cfoUsers) {
         await this.prisma.$executeRawUnsafe(
           `INSERT INTO users.notifications (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", data, "createdAt")
@@ -486,14 +504,7 @@ export class PurchasingService {
   // إشعار المدير المالي بطلب إلغاء فاتورة بانتظار قراره
   private async notifyCfoCancelRequested(invoice: { id: string; documentNo: string }) {
     try {
-      const cfoUsers = await this.prisma.$queryRaw<Array<{ userId: string }>>`
-        SELECT DISTINCT u.id as "userId"
-        FROM users.users u
-        JOIN users.user_roles ur ON ur."userId" = u.id
-        JOIN users.role_permissions rp ON rp."roleId" = ur."roleId"
-        JOIN users.permissions p ON p.id = rp."permissionId"
-        WHERE p.name = 'requests:cfo-approve' AND u.status = 'ACTIVE'
-      `;
+      const cfoUsers = await this.financialApprovers();
       for (const { userId } of cfoUsers) {
         await this.prisma.$executeRawUnsafe(
           `INSERT INTO users.notifications (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", data, "createdAt")
