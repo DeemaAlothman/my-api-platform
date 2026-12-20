@@ -20,4 +20,8 @@ export class CreatePeriodDto {
   @IsBoolean()
   @IsOptional()
   isActive?: boolean;
+
+  // { PERFORMANCE, SKILLS, BEHAVIOR } ومجموعها 100 — يُفحص المضمون في الخدمة
+  @Allow()
+  categoryWeights?: Record<string, number>;
 }

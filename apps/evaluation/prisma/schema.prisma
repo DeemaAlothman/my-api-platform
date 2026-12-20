@@ -19,10 +19,12 @@ model EvaluationPeriod {
   endDate     DateTime @db.Date
   status      PeriodStatus @default(DRAFT)
   isActive    Boolean  @default(true)
+  categoryWeights Json? // { PERFORMANCE, SKILLS, BEHAVIOR } ومجموعها 100
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
   forms       EvaluationForm[]
+  snapshot    EvaluationPeriodSnapshot?
 
   @@schema("evaluation")
 }
@@ -31,6 +33,42 @@ enum PeriodStatus {
   DRAFT
   OPEN
   CLOSED
+
+  @@schema("evaluation")
+}
+
+// نسخة ثابتة من الأوزان والمعايير تُحفظ عند فتح الفترة، وعليها وحدها يعتمد الحساب
+model EvaluationPeriodSnapshot {
+  periodId        String   @id
+  categoryWeights Json
+  criteria        Json
+  finalWeights    Json
+  createdAt       DateTime @default(now())
+
+  period          EvaluationPeriod @relation(fields: [periodId], references: [id], onDelete: Cascade)
+
+  @@schema("evaluation")
+}
+
+// من يحق له تقييم الموظف كزميل — تُحدَّد القائمة عند بداية المرحلة
+model EvaluationPeerAssignment {
+  id        String   @id @default(uuid())
+  formId    String
+  userId    String
+  createdAt DateTime @default(now())
+
+  form      EvaluationForm @relation(fields: [formId], references: [id], onDelete: Cascade)
+
+  @@unique([formId, userId])
+  @@index([userId])
+  @@schema("evaluation")
+}
+
+// صف واحد دائماً (id = 1)
+model EvaluationSettings {
+  id            Int      @id @default(1)
+  peerStageDays Int      @default(7)
+  updatedAt     DateTime @default(now()) @updatedAt
 
   @@schema("evaluation")
 }
@@ -62,6 +100,7 @@ enum CriteriaCategory {
   SKILLS           // المهارات
   ACHIEVEMENT      // الإنجازات
   DEVELOPMENT      // التطوير الذاتي
+  GOALS            // الأهداف (معلّقة — لا تدخل في الحساب)
 
   @@schema("evaluation")
 }
@@ -88,7 +127,14 @@ model EvaluationForm {
   managerWeaknesses     String?
   managerRecommendations String?
 
+  // Peer stage
+  totalPeerScore        Float?    // من 100
+  peerDeadline          DateTime?
+  peerClosedAt          DateTime?
+  peerOverdueNotifiedAt DateTime?
+
   // HR Review
+  hrScore               Int?      // من 1 إلى 10
   hrReviewedBy          String?
   hrReviewedAt          DateTime?
   hrComments            String?
@@ -111,6 +157,7 @@ model EvaluationForm {
   period                EvaluationPeriod @relation(fields: [periodId], references: [id])
   sections              EvaluationSection[]
   peerEvaluations       PeerEvaluation[]
+  peerAssignments       EvaluationPeerAssignment[]
   goals                 EmployeeGoal[]
 
   @@unique([periodId, employeeId])
@@ -134,6 +181,12 @@ enum EvaluationStatus {
   HR_REVIEWED
   PENDING_GM_APPROVAL
   COMPLETED
+  // المسار الحالي: PENDING_SELF ← MANAGER_EVALUATION ← PEER_EVALUATION ← HR_REVIEW ← GM_APPROVAL ← COMPLETED
+  // وما عداها قيم قديمة تبقى لأجل الصفوف السابقة
+  MANAGER_EVALUATION
+  PEER_EVALUATION
+  HR_REVIEW
+  GM_APPROVAL
 
   @@schema("evaluation")
 }
@@ -197,7 +250,8 @@ model PeerEvaluation {
   id              String   @id @default(uuid())
   formId          String
   peerId          String   // الموظف الذي يقيّم
-  rating          PeerRating
+  rating          PeerRating? // قديم — حلّ محلّه score
+  score           Int?        // من 1 إلى 10
   strengths       String?
   improvements    String?
   comments        String?

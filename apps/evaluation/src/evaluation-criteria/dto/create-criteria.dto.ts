@@ -15,6 +15,7 @@ export enum CriteriaCategory {
   SKILLS = 'SKILLS',
   ACHIEVEMENT = 'ACHIEVEMENT',
   DEVELOPMENT = 'DEVELOPMENT',
+  GOALS = 'GOALS',
 }
 
 export class CreateCriteriaDto {

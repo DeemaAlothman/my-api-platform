@@ -21,9 +21,10 @@ export class DashboardDataController {
   // طلبات المدير المباشر المعلّقة (تقييمات + فترات تجربة) — تُحسب بغض النظر عن الدور
   // المرسَل، لأن مستخدم ممكن يكون CEO/HR ومدير مباشر لموظفين بنفس الوقت، والدور المرسَل
   // بيكون واحد بس (CEO له أولوية بـderiveRole بالـgateway)
-  private async getManagerPendingData(employeeId: string) {
+  private async getManagerPendingData(employeeId: string, userId: string) {
     const pendingEvaluations = await this.prisma.evaluationForm.findMany({
-      where: { evaluatorId: employeeId, status: 'PENDING_MANAGER' },
+      // evaluatorId في EvaluationForm هو معرّف المستخدم لا الموظف
+      where: { evaluatorId: userId, status: { in: ['PENDING_MANAGER', 'MANAGER_EVALUATION'] } },
       select: { id: true, employeeId: true, status: true, createdAt: true },
       orderBy: { createdAt: 'desc' },
     });
@@ -40,6 +41,7 @@ export class DashboardDataController {
   @Get('data')
   async getData(@Req() req: Request, @Query('role') role: string) {
     const username: string = (req as any).user?.username;
+    const userId: string = (req as any).user?.userId ?? '';
     const employeeId = await this.resolveEmployeeId(username);
 
     if (role === 'EMPLOYEE') {
@@ -54,7 +56,7 @@ export class DashboardDataController {
     }
 
     if (role === 'MANAGER') {
-      return employeeId ? this.getManagerPendingData(employeeId) : { pendingEvaluations: [], pendingProbations: [] };
+      return employeeId ? this.getManagerPendingData(employeeId, userId) : { pendingEvaluations: [], pendingProbations: [] };
     }
 
     if (role === 'HR') {
@@ -62,9 +64,9 @@ export class DashboardDataController {
         where: { status: 'PENDING_HR' },
       });
       const evaluationsPendingHR = await this.prisma.evaluationForm.count({
-        where: { status: 'PENDING_HR_REVIEW' },
+        where: { status: { in: ['PENDING_HR_REVIEW', 'HR_REVIEW'] } },
       });
-      const managerData = employeeId ? await this.getManagerPendingData(employeeId) : null;
+      const managerData = employeeId ? await this.getManagerPendingData(employeeId, userId) : null;
       return { probationsPendingHR, evaluationsPendingHR, ...managerData };
     }
 
@@ -74,7 +76,7 @@ export class DashboardDataController {
         select: { id: true, employeeId: true, status: true, createdAt: true },
         orderBy: { createdAt: 'desc' },
       });
-      const managerData = employeeId ? await this.getManagerPendingData(employeeId) : null;
+      const managerData = employeeId ? await this.getManagerPendingData(employeeId, userId) : null;
       return { probationsPendingCEO, ...managerData };
     }
 

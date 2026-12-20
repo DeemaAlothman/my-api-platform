@@ -1,16 +1,14 @@
-import { IsEnum, IsString, IsOptional, IsBoolean } from 'class-validator';
+import { IsString, IsOptional, IsBoolean, IsInt, Min, Max, IsDefined } from 'class-validator';
 
-export enum PeerRating {
-  EXCELLENT = 'EXCELLENT',
-  VERY_GOOD = 'VERY_GOOD',
-  GOOD = 'GOOD',
-  SATISFACTORY = 'SATISFACTORY',
-  NEEDS_IMPROVEMENT = 'NEEDS_IMPROVEMENT',
-}
+const SCORE_MESSAGE = 'score يجب أن يكون رقماً صحيحاً من 1 إلى 10';
 
 export class CreatePeerEvaluationDto {
-  @IsEnum(PeerRating)
-  rating: PeerRating;
+  // IsDefined لازمة: الفحص العام يتخطى الحقول الغائبة (skipMissingProperties)
+  @IsDefined({ message: 'العلامة (score) إجبارية' })
+  @IsInt({ message: SCORE_MESSAGE })
+  @Min(1, { message: SCORE_MESSAGE })
+  @Max(10, { message: SCORE_MESSAGE })
+  score: number;
 
   @IsString()
   @IsOptional()
@@ -24,6 +22,7 @@ export class CreatePeerEvaluationDto {
   @IsOptional()
   comments?: string;
 
+  // مقبول كي لا يُرفض الطلب، ومُهمَل: التقييم مجهول دائماً
   @IsBoolean()
   @IsOptional()
   isAnonymous?: boolean;

@@ -23,7 +23,8 @@ export class AuditInterceptor implements NestInterceptor {
         // التقاط تفاصيل العملية (جسم الطلب) منقّاة من الحقول الحساسة والكبيرة
         let metadata: string | null = null;
         try {
-          const body = req.body;
+          // تقييم الزملاء مجهول: لا يُنسخ مضمونه بجوار اسم صاحبه في سجل التدقيق
+          const body = resource === 'peer-evaluations' ? null : req.body;
           if (body && typeof body === 'object' && !Array.isArray(body)) {
             const clean: Record<string, any> = {};
             for (const [k, v] of Object.entries(body)) {

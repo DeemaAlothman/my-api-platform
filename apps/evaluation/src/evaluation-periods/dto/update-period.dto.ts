@@ -1,4 +1,4 @@
-import { IsString, IsDateString, IsOptional, IsBoolean } from 'class-validator';
+import { IsString, IsDateString, IsOptional, IsBoolean, Allow } from 'class-validator';
 
 export class UpdatePeriodDto {
   @IsString()
@@ -20,4 +20,8 @@ export class UpdatePeriodDto {
   @IsBoolean()
   @IsOptional()
   isActive?: boolean;
+
+  // { PERFORMANCE, SKILLS, BEHAVIOR } ومجموعها 100 — يُفحص المضمون في الخدمة
+  @Allow()
+  categoryWeights?: Record<string, number>;
 }

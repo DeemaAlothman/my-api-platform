@@ -12,6 +12,7 @@ import {
 import { EvaluationPeriodsService } from './evaluation-periods.service';
 import { CreatePeriodDto } from './dto/create-period.dto';
 import { UpdatePeriodDto } from './dto/update-period.dto';
+import { UpdateSettingsDto } from './dto/update-settings.dto';
 import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard, Permission } from '@shared';
 
@@ -27,6 +28,19 @@ export class EvaluationPeriodsController {
     @Query('limit') limit?: string,
   ) {
     return this.periodsService.findAll({ status, page, limit });
+  }
+
+  // قبل ':id' وإلا ابتلعها
+  @Get('settings')
+  @Permission('evaluation:periods:manage')
+  getSettings() {
+    return this.periodsService.getSettings();
+  }
+
+  @Patch('settings')
+  @Permission('evaluation:periods:manage')
+  updateSettings(@Body() dto: UpdateSettingsDto) {
+    return this.periodsService.updateSettings(dto.peerStageDays);
   }
 
   @Get(':id')

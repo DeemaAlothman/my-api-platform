@@ -1,16 +1,14 @@
-import { IsEnum, IsString, IsOptional } from 'class-validator';
-
-export enum ApprovalStatus {
-  APPROVED = 'APPROVED',
-  REJECTED = 'REJECTED',
-  NEEDS_REVISION = 'NEEDS_REVISION',
-}
+import { IsDefined, IsIn, IsOptional, IsString, Matches } from 'class-validator';
 
 export class GMApprovalDto {
-  @IsEnum(ApprovalStatus)
-  status: ApprovalStatus;
-
-  @IsString()
+  // لم تعد هناك موافقة أو رفض. تُقبل APPROVED وحدها ريثما تتوقف الواجهة عن إرسالها:
+  // قبولُ REJECTED بصمت كان سيُكمل تقييماً أراد صاحبُه رفضه
   @IsOptional()
-  comments?: string;
+  @IsIn(['APPROVED'], { message: 'لم يعد الرفض متاحاً، أرسل التوصية في comments' })
+  status?: string;
+
+  @IsDefined({ message: 'توصية المدير التنفيذي (comments) إجبارية' })
+  @IsString({ message: 'توصية المدير التنفيذي (comments) إجبارية' })
+  @Matches(/\S/, { message: 'توصية المدير التنفيذي (comments) إجبارية' })
+  comments: string;
 }

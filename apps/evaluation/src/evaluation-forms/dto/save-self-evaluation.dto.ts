@@ -5,13 +5,16 @@ import {
   ValidateNested,
   IsInt,
   Min,
+  IsDefined,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class SectionScoreDto {
+  @IsDefined()
   @IsString()
   criteriaId: string;
 
+  @IsDefined()
   @IsInt()
   @Min(0)
   score: number;
@@ -22,6 +25,7 @@ export class SectionScoreDto {
 }
 
 export class SaveSelfEvaluationDto {
+  @IsDefined()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => SectionScoreDto)

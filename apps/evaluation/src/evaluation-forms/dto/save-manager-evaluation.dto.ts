@@ -5,13 +5,16 @@ import {
   ValidateNested,
   IsInt,
   Min,
+  IsDefined,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class ManagerSectionScoreDto {
+  @IsDefined()
   @IsString()
   criteriaId: string;
 
+  @IsDefined()
   @IsInt()
   @Min(0)
   score: number;
@@ -22,6 +25,7 @@ export class ManagerSectionScoreDto {
 }
 
 export class SaveManagerEvaluationDto {
+  @IsDefined()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => ManagerSectionScoreDto)

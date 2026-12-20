@@ -71,8 +71,9 @@ export class EvaluationFormsController {
     return this.formsService.submitSelfEvaluation(id, user);
   }
 
+  // بلا صلاحية خاصة: الخدمة لا تقبل إلا المدير المسجَّل على هذا التقييم بعينه،
+  // ومديرٌ دورُه لا يحملها كان سيوقف تقييم موظفيه
   @Patch(':id/manager')
-  @Permission('evaluation:forms:manager-evaluate')
   saveManagerEvaluation(
     @Param('id') id: string,
     @Body() dto: SaveManagerEvaluationDto,
@@ -82,12 +83,23 @@ export class EvaluationFormsController {
   }
 
   @Post(':id/manager/submit')
-  @Permission('evaluation:forms:manager-evaluate')
   submitManagerEvaluation(
     @Param('id') id: string,
     @User() user: CurrentUser,
   ) {
     return this.formsService.submitManagerEvaluation(id, user);
+  }
+
+  @Post(':id/peers/remind')
+  @Permission('evaluation:forms:hr-review')
+  remindPeers(@Param('id') id: string) {
+    return this.formsService.remindPeers(id);
+  }
+
+  @Post(':id/peers/close')
+  @Permission('evaluation:forms:hr-review')
+  closePeers(@Param('id') id: string, @User() user: CurrentUser) {
+    return this.formsService.closePeers(id, user);
   }
 
   @Post(':id/hr-review')

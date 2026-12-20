@@ -6,10 +6,36 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { CreatePeriodDto } from './dto/create-period.dto';
 import { UpdatePeriodDto } from './dto/update-period.dto';
+import { EvaluationWorkflowService } from '../evaluation-workflow/evaluation-workflow.service';
+import { CategoryWeights, SCORED_CATEGORIES, parseCategoryWeights } from '../evaluation-workflow/scoring';
 
 @Injectable()
 export class EvaluationPeriodsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private workflow: EvaluationWorkflowService,
+  ) {}
+
+  private async parseWeights(input: unknown): Promise<CategoryWeights> {
+    const weights = parseCategoryWeights(input);
+    if (typeof weights === 'string') throw new BadRequestException(weights);
+    await this.workflow.assertWeightsMatchCriteria(this.prisma, weights);
+    return weights;
+  }
+
+  async getSettings() {
+    return { peerStageDays: await this.workflow.peerStageDays() };
+  }
+
+  /** يسري على مراحل الزملاء التي تبدأ بعده، والمهل الجارية تبقى كما حُدّدت. */
+  async updateSettings(peerStageDays: number) {
+    await this.prisma.evaluationSettings.upsert({
+      where: { id: 1 },
+      update: { peerStageDays },
+      create: { id: 1, peerStageDays },
+    });
+    return this.getSettings();
+  }
 
   async findAll(filters?: { status?: string; page?: number | string; limit?: number | string }) {
     const where: any = {};
@@ -68,9 +94,13 @@ export class EvaluationPeriodsService {
       );
     }
 
+    const { categoryWeights, ...fields } = createPeriodDto;
+    const weights = categoryWeights != null ? await this.parseWeights(categoryWeights) : undefined;
+
     return this.prisma.evaluationPeriod.create({
       data: {
-        ...createPeriodDto,
+        ...fields,
+        ...(weights ? { categoryWeights: weights } : {}),
         code: createPeriodDto.code!,
         startDate: new Date(createPeriodDto.startDate),
         endDate: new Date(createPeriodDto.endDate),
@@ -79,9 +109,26 @@ export class EvaluationPeriodsService {
   }
 
   async update(id: string, updatePeriodDto: UpdatePeriodDto) {
-    await this.findOne(id);
+    const period = await this.findOne(id);
 
-    const data: any = { ...updatePeriodDto };
+    const { categoryWeights, ...fields } = updatePeriodDto;
+    const data: any = { ...fields };
+
+    let activates = false;
+    if (categoryWeights != null) {
+      const weights = await this.parseWeights(categoryWeights);
+      const current = period.categoryWeights as CategoryWeights | null;
+      const same = current !== null && SCORED_CATEGORIES.every((c) => current[c] === weights[c]);
+      if (!same) {
+        const snapshot = await this.prisma.evaluationPeriodSnapshot.findUnique({ where: { periodId: id } });
+        if (snapshot) {
+          throw new BadRequestException('لا يمكن تعديل أوزان الفئات بعد فتح الفترة');
+        }
+        data.categoryWeights = weights;
+        // فترة فُتحت قبل وجود الأوزان: تُعطى أوزانها مرة واحدة فتتفعّل
+        activates = period.status === 'OPEN';
+      }
+    }
 
     if (updatePeriodDto.startDate) {
       data.startDate = new Date(updatePeriodDto.startDate);
@@ -91,10 +138,13 @@ export class EvaluationPeriodsService {
       data.endDate = new Date(updatePeriodDto.endDate);
     }
 
-    return this.prisma.evaluationPeriod.update({
-      where: { id },
-      data,
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.evaluationPeriod.update({ where: { id }, data });
+      if (activates) await this.workflow.ensureSnapshot(tx, id);
+      return row;
     });
+    if (activates) await this.workflow.notifySelf({ periodId: id });
+    return updated;
   }
 
   async delete(id: string) {
@@ -123,10 +173,14 @@ export class EvaluationPeriodsService {
       throw new BadRequestException('Period is already open');
     }
 
-    return this.prisma.evaluationPeriod.update({
-      where: { id },
-      data: { status: 'OPEN' },
+    const reopened = period.status === 'CLOSED';
+    const opened = await this.prisma.$transaction(async (tx) => {
+      await this.workflow.ensureSnapshot(tx, id);
+      return tx.evaluationPeriod.update({ where: { id }, data: { status: 'OPEN' } });
     });
+    // إعادة الفتح ليست بداية جديدة، فلا يُعاد إشعار الجميع
+    if (!reopened) await this.workflow.notifySelf({ periodId: id });
+    return opened;
   }
 
   async closePeriod(id: string) {
@@ -198,11 +252,8 @@ export class EvaluationPeriodsService {
     const eligible = new Set(eligibleIds);
     const targetEmployeeIds = selection === 'ALL' ? eligibleIds : selection;
 
-    // Get active criteria
-    const criteria = await this.prisma.evaluationCriteria.findMany({
-      where: { isActive: true },
-      orderBy: { displayOrder: 'asc' },
-    });
+    const criteriaIds = await this.workflow.criteriaIdsForNewForm(id);
+    const createdFormIds: string[] = [];
 
     const results = {
       created: 0,
@@ -244,24 +295,25 @@ export class EvaluationPeriodsService {
         const evaluatorId = managerRows.length > 0 ? managerRows[0].evaluatorId : null;
 
         // Create form with sections
-        await this.prisma.evaluationForm.create({
+        const form = await this.prisma.evaluationForm.create({
           data: {
             periodId: id,
             employeeId,
             evaluatorId,
             sections: {
-              create: criteria.map((c) => ({
-                criteriaId: c.id,
-              })),
+              create: criteriaIds.map((criteriaId) => ({ criteriaId })),
             },
           },
         });
 
+        createdFormIds.push(form.id);
         results.created++;
       } catch (error) {
         results.errors.push(`Failed to create form for employee ${employeeId}: ${error.message}`);
       }
     }
+
+    if (createdFormIds.length > 0) await this.workflow.notifySelf({ formIds: createdFormIds });
 
     return {
       periodId: id,
