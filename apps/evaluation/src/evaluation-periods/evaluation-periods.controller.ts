@@ -68,8 +68,8 @@ export class EvaluationPeriodsController {
   @Permission('evaluation:periods:manage')
   generateForms(
     @Param('id') id: string,
-    @Body() body: { employeeIds?: string[] },
+    @Body() body: { employeeIds?: string[]; all?: boolean },
   ) {
-    return this.periodsService.generateForms(id, body?.employeeIds);
+    return this.periodsService.generateForms(id, body);
   }
 }

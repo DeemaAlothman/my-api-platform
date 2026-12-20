@@ -142,27 +142,61 @@ export class EvaluationPeriodsService {
     });
   }
 
-  async generateForms(id: string, employeeIds?: string[]) {
+  // من تُنشأ لهم النماذج: إما موظفون مختارون وإما الكل، ولا يُستنتج «الكل» من اختيار فارغ
+  // أو من حقل بغير اسمه، فإنشاء نماذج للشركة كلها لا يُتراجع عنه من الواجهة.
+  // والطلب بلا جسم يبقى بمعنى «الكل» لأن الواجهة الحالية ترسله هكذا.
+  private resolveSelection(body: unknown): string[] | 'ALL' {
+    const bad = (message: string) =>
+      new BadRequestException({ code: 'VALIDATION_ERROR', message, details: [] });
+
+    if (body === undefined || body === null) return 'ALL';
+    if (typeof body !== 'object' || Array.isArray(body)) {
+      throw bad('أرسل employeeIds للموظفين المختارين أو all: true للكل');
+    }
+
+    const { employeeIds, all } = body as { employeeIds?: unknown; all?: unknown };
+    if (all !== undefined && typeof all !== 'boolean') throw bad('all يجب أن تكون true أو false');
+
+    if (all === true) {
+      if (Array.isArray(employeeIds) ? employeeIds.length > 0 : employeeIds != null) {
+        throw bad('اختر إما الكل وإما موظفين محددين، لا الاثنين معاً');
+      }
+      return 'ALL';
+    }
+    if (employeeIds === undefined && all === undefined && Object.keys(body).length === 0) return 'ALL';
+
+    if (!Array.isArray(employeeIds) || employeeIds.length === 0) {
+      throw bad('اختر موظفاً واحداً على الأقل، أو اختر الكل');
+    }
+    if (!employeeIds.every((e) => typeof e === 'string' && e.trim() !== '')) {
+      throw bad('employeeIds يجب أن تكون قائمة معرّفات موظفين');
+    }
+    return [...new Set((employeeIds as string[]).map((e) => e.trim()))];
+  }
+
+  async generateForms(id: string, body?: { employeeIds?: string[]; all?: boolean }) {
+    const selection = this.resolveSelection(body);
     const period = await this.findOne(id);
 
     if (period.status === 'CLOSED') {
       throw new BadRequestException('Cannot generate forms for closed period');
     }
 
-    // If no employeeIds provided, fetch all active employees
-    let targetEmployeeIds: string[] = Array.isArray(employeeIds) ? employeeIds : [];
-    if (targetEmployeeIds.length === 0) {
-      try {
-        const employees = (await this.prisma.$queryRawUnsafe(
-          `SELECT id FROM users.employees WHERE "deletedAt" IS NULL`,
-        )) as Array<{ id: string }>;
-        targetEmployeeIds = Array.isArray(employees) ? employees.map((e) => e.id) : [];
-        console.log(`[generateForms] fetched ${targetEmployeeIds.length} employees`);
-      } catch (err) {
-        console.error('[generateForms] failed to fetch employees:', err?.message);
-        throw new BadRequestException(`Failed to fetch employees: ${err?.message}`);
-      }
+    // من على رأس عمله فقط: لا نموذج لمستقيل ولا لمنتهية خدمته (نفس شرط تقييم 360)
+    let eligibleIds: string[];
+    try {
+      const employees = (await this.prisma.$queryRawUnsafe(
+        `SELECT id FROM users.employees
+         WHERE "deletedAt" IS NULL
+           AND "employmentStatus"::text NOT IN ('TERMINATED', 'INACTIVE')`,
+      )) as Array<{ id: string }>;
+      eligibleIds = employees.map((e) => e.id);
+    } catch (err) {
+      console.error('[generateForms] failed to fetch employees:', err?.message);
+      throw new BadRequestException(`Failed to fetch employees: ${err?.message}`);
     }
+    const eligible = new Set(eligibleIds);
+    const targetEmployeeIds = selection === 'ALL' ? eligibleIds : selection;
 
     // Get active criteria
     const criteria = await this.prisma.evaluationCriteria.findMany({
@@ -177,6 +211,10 @@ export class EvaluationPeriodsService {
     };
 
     for (const employeeId of targetEmployeeIds) {
+      if (!eligible.has(employeeId)) {
+        results.errors.push(`الموظف ${employeeId} غير موجود أو ليس على رأس عمله`);
+        continue;
+      }
       try {
         // Check if form already exists
         const existingForm = await this.prisma.evaluationForm.findUnique({
