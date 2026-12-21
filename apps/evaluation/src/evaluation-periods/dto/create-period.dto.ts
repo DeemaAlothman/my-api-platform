@@ -1,4 +1,6 @@
-import { IsString, IsDateString, IsOptional, IsBoolean, Allow } from 'class-validator';
+import { IsString, IsDateString, IsOptional, IsBoolean, IsIn, Allow } from 'class-validator';
+
+export const PERIOD_TYPES = ['FULL_360', 'MANAGER_ONLY'] as const;
 
 export class CreatePeriodDto {
   @Allow()
@@ -16,6 +18,11 @@ export class CreatePeriodDto {
 
   @IsDateString()
   endDate: string;
+
+  // يُثبَّت عند الإنشاء ولا يتغيّر
+  @IsIn(PERIOD_TYPES, { message: 'type يجب أن يكون FULL_360 أو MANAGER_ONLY' })
+  @IsOptional()
+  type?: (typeof PERIOD_TYPES)[number];
 
   @IsBoolean()
   @IsOptional()

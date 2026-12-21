@@ -17,6 +17,7 @@ export class PeerEvaluationsService {
   async create(formId: string, dto: CreatePeerEvaluationDto, user: CurrentUser) {
     const result = await this.prisma.$transaction(async (tx) => {
       const form = await this.workflow.lockForm(tx, formId);
+      this.workflow.assertFull360(form.period);
 
       // القائمة أولاً: من ليس فيها لا يُخبَر بحال التقييم
       const assigned = await tx.evaluationPeerAssignment.findUnique({

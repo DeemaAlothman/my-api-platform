@@ -7,6 +7,7 @@ import {
   SCORED_CATEGORIES,
   SUSPENDED_CATEGORY,
   ScoringSnapshot,
+  PeriodType,
   CATEGORY_LABELS,
   findEmptyWeightedCategories,
   parseCategoryWeights,
@@ -66,6 +67,13 @@ export class EvaluationWorkflowService {
       throw new BadRequestException('فترة التقييم بانتظار تحديد أوزان الفئات من الموارد البشرية');
     }
     return period.snapshot as ScoringSnapshot;
+  }
+
+  /** خطوات المسار الكامل لا وجود لها في التقييم الدوري. */
+  assertFull360(period: { type: string }) {
+    if (period.type === 'MANAGER_ONLY') {
+      throw new BadRequestException('هذا تقييم دوري يقيّم فيه المدير المباشر فقط، وهذه الخطوة ليست جزءاً منه');
+    }
   }
 
   // ─── تفعيل الفترة ────────────────────────────────────────────────────────
@@ -131,13 +139,13 @@ export class EvaluationWorkflowService {
           weight: c.weight,
           maxScore: c.maxScore,
         })),
-        finalWeights: { ...FINAL_WEIGHTS },
+        finalWeights: { ...FINAL_WEIGHTS[period.type] },
       },
     });
 
     // نماذج أُنشئت قبل إضافة معيار: تُكمَل أقسامها، ولا يُحذف منها شيء
     const forms = await tx.evaluationForm.findMany({
-      where: { periodId, status: 'PENDING_SELF' },
+      where: { periodId, status: { in: ['PENDING_SELF', 'MANAGER_EVALUATION'] } },
       select: { id: true },
     });
     if (forms.length > 0) {
@@ -146,6 +154,11 @@ export class EvaluationWorkflowService {
         skipDuplicates: true,
       });
     }
+  }
+
+  /** الحقول الأولى لنموذج جديد حسب نوع الفترة. */
+  initialStage(type: PeriodType) {
+    return { status: type === 'MANAGER_ONLY' ? ('MANAGER_EVALUATION' as const) : ('PENDING_SELF' as const) };
   }
 
   /** معايير نموذج جديد: من نسخة الفترة إن وُجدت، وإلا المعايير الفعّالة. */
@@ -183,7 +196,7 @@ export class EvaluationWorkflowService {
 
   /** المقيّم المسجَّل على النموذج إن كان حسابه فعّالاً، وإلا المدير المباشر الحالي. */
   async resolveManagerUserId(
-    tx: Tx,
+    tx: Tx | PrismaService,
     form: { employeeId: string; evaluatorId: string | null },
   ): Promise<string | null> {
     const rows = await tx.$queryRaw<Array<{ id: string }>>`
@@ -234,8 +247,8 @@ export class EvaluationWorkflowService {
   // النوع GENERAL والتمييز في data.type، كباقي إشعارات النظام: قيمةٌ جديدة في نوع
   // الإشعار بقاعدة users تكسر قراءة الإشعارات كلها حتى تُحدَّث تلك الخدمة.
   private async insert(
-    rows: Array<{ userId: string; formId: string }>,
-    step: EvaluationStep | 'COMPLETED',
+    rows: Array<{ userId: string; formId: string | null }>,
+    step: EvaluationStep | 'MANAGER_EVALUATION' | 'COMPLETED',
     title: string,
     message: string,
   ): Promise<void> {
@@ -245,9 +258,9 @@ export class EvaluationWorkflowService {
         (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", data, "isRead", "createdAt")
       SELECT gen_random_uuid()::text, t.user_id, 'GENERAL'::users."NotificationType",
              ${title}, ${title}, ${message}, ${message},
-             jsonb_build_object('type', 'EVALUATION_STEP', 'formId', t.form_id, 'step', ${step}::text),
+             jsonb_build_object('type', 'EVALUATION_STEP', 'formId', NULLIF(t.form_id, ''), 'step', ${step}::text),
              false, NOW()
-      FROM unnest(${rows.map((r) => r.userId)}::text[], ${rows.map((r) => r.formId)}::text[]) AS t(user_id, form_id)`;
+      FROM unnest(${rows.map((r) => r.userId)}::text[], ${rows.map((r) => r.formId ?? '')}::text[]) AS t(user_id, form_id)`;
   }
 
   /** فشل الإشعار لا يُبطل خطوةً حُفظت، لكنه يُسجَّل. */
@@ -284,6 +297,69 @@ export class EvaluationWorkflowService {
         return userId ? [{ userId, formId: f.id }] : [];
       });
       await this.insert(rows, 'SELF', 'تقييم الأداء', 'بدأت فترة التقييم: قيّم نفسك');
+    });
+  }
+
+  /** الفترة بدأت (أو تفعّلت): يُبلَّغ من عليه الخطوة الأولى حسب نوعها. */
+  async notifyPeriodStarted(periodId: string) {
+    await this.notifySelf({ periodId });
+    await this.notifyPeriodicManagers({ periodId });
+  }
+
+  /** نماذج أُضيفت إلى فترة، ولا يُبلَّغ أحد إن لم تكن مفتوحة ومفعَّلة. */
+  async notifyFormsCreated(formIds: string[]) {
+    await this.notifySelf({ formIds });
+    await this.notifyPeriodicManagers({ formIds });
+  }
+
+  /** الدوري: إشعار واحد لكل مدير بعدد موظفيه، لا إشعار عن كل موظف. */
+  private async notifyPeriodicManagers(where: { periodId?: string; formIds?: string[] }) {
+    await this.safely(async () => {
+      const forms = await this.prisma.evaluationForm.findMany({
+        where: {
+          status: 'MANAGER_EVALUATION',
+          evaluatorId: { not: null },
+          period: { type: 'MANAGER_ONLY', status: 'OPEN', snapshot: { isNot: null } },
+          ...(where.periodId ? { periodId: where.periodId } : {}),
+          ...(where.formIds ? { id: { in: where.formIds } } : {}),
+        },
+        select: { evaluatorId: true, period: { select: { nameAr: true } } },
+      });
+      const counts = new Map<string, number>();
+      for (const f of forms) counts.set(f.evaluatorId!, (counts.get(f.evaluatorId!) ?? 0) + 1);
+      for (const [userId, count] of counts) {
+        await this.insert(
+          [{ userId, formId: null }],
+          'MANAGER_EVALUATION',
+          'التقييم الدوري لموظفيك',
+          `${forms[0].period.nameAr}: عدد الموظفين المطلوب منك تقييمهم ${count}`,
+        );
+      }
+    });
+  }
+
+  /** الدوري اكتمل: الموارد البشرية للاطلاع، والموظف لأن نتيجته صارت متاحة. */
+  async notifyPeriodicCompleted(formId: string, employeeId: string) {
+    await this.safely(async () => {
+      const name = await this.employeeName(employeeId);
+      const hr = await this.usersWithPermission(PERM_HR_REVIEW);
+      const owner = await this.prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT u.id FROM users.employees e JOIN users.users u ON u.id = e."userId"
+        WHERE e.id = ${employeeId} AND e."deletedAt" IS NULL
+          AND u.status::text = 'ACTIVE' AND u."deletedAt" IS NULL`;
+      const ownerId = owner[0]?.id;
+      await this.insert(
+        hr.filter((userId) => userId !== ownerId).map((userId) => ({ userId, formId })),
+        'COMPLETED',
+        'اكتمل تقييم دوري',
+        `أنهى المدير المباشر التقييم الدوري للموظف ${name}`,
+      );
+      await this.insert(
+        ownerId ? [{ userId: ownerId, formId }] : [],
+        'COMPLETED',
+        'نتيجة تقييمك الدوري',
+        'نتيجة تقييمك الدوري متاحة الآن',
+      );
     });
   }
 

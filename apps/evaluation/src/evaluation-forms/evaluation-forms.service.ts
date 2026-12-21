@@ -42,6 +42,15 @@ const FORM_INCLUDE = {
 
 type FullForm = Prisma.EvaluationFormGetPayload<{ include: typeof FORM_INCLUDE }>;
 
+const HIDDEN_MANAGER = {
+  managerScore: null,
+  totalManagerScore: null,
+  managerComments: null,
+  managerStrengths: null,
+  managerWeaknesses: null,
+  managerRecommendations: null,
+};
+
 const HIDDEN_RESULTS = {
   totalPeerScore: null,
   hrScore: null,
@@ -91,12 +100,21 @@ export class EvaluationFormsService {
     }
 
     const criteriaIds = await this.workflow.criteriaIdsForNewForm(dto.periodId);
+    let evaluatorId: string | null | undefined = dto.evaluatorId;
+    if (period.type === 'MANAGER_ONLY') {
+      evaluatorId = await this.workflow.resolveManagerUserId(this.prisma, {
+        employeeId: dto.employeeId,
+        evaluatorId: null,
+      });
+      if (!evaluatorId) throw new BadRequestException('لا يوجد لهذا الموظف مدير مباشر بحساب فعّال');
+    }
 
     const form = await this.prisma.evaluationForm.create({
       data: {
         periodId: dto.periodId,
         employeeId: dto.employeeId,
-        evaluatorId: dto.evaluatorId,
+        evaluatorId,
+        ...this.workflow.initialStage(period.type),
         sections: {
           create: criteriaIds.map((criteriaId) => ({ criteriaId })),
         },
@@ -111,7 +129,7 @@ export class EvaluationFormsService {
       },
     });
 
-    await this.workflow.notifySelf({ formIds: [form.id] });
+    await this.workflow.notifyFormsCreated([form.id]);
     return form;
   }
 
@@ -123,11 +141,19 @@ export class EvaluationFormsService {
       throw new NotFoundException('No employee record found for your account');
     }
 
-    const form = await this.prisma.evaluationForm.findFirst({
-      where: { employeeId, ...(periodId ? { periodId } : {}) },
-      include: FORM_INCLUDE,
-      orderBy: { createdAt: 'desc' },
-    });
+    // الدوري لا يظهر لصاحبه قبل اكتماله
+    const where: Prisma.EvaluationFormWhereInput = {
+      employeeId,
+      ...(periodId ? { periodId } : {}),
+      NOT: { period: { type: 'MANAGER_ONLY' }, status: { not: 'COMPLETED' } },
+    };
+    const newest = { include: FORM_INCLUDE, orderBy: { createdAt: 'desc' } } as const;
+    // قد تتزامن الفترات: ما ينتظر تقييم الموظف لنفسه يسبق نتيجةً دورية أحدث منه
+    const form =
+      (await this.prisma.evaluationForm.findFirst({
+        where: { AND: [where, { status: 'PENDING_SELF', period: { status: 'OPEN' } }] },
+        ...newest,
+      })) ?? (await this.prisma.evaluationForm.findFirst({ where, ...newest }));
 
     if (!form) {
       throw new NotFoundException('No evaluation form found for you');
@@ -173,10 +199,14 @@ export class EvaluationFormsService {
     ]);
 
     const employees = await this.workflow.employeesByIds(forms.map((f) => f.employeeId));
-    const items = forms.map((f) => ({
-      ...this.withTotals(f, f.employeeId !== myEmployeeId || f.status === 'COMPLETED'),
-      employee: employees.get(f.employeeId) ?? null,
-    }));
+    const items = forms.map((f) => {
+      const own = f.employeeId === myEmployeeId && f.status !== 'COMPLETED';
+      return {
+        ...this.withTotals(f, !own),
+        ...(own && f.period.type === 'MANAGER_ONLY' ? HIDDEN_MANAGER : {}),
+        employee: employees.get(f.employeeId) ?? null,
+      };
+    });
 
     return { items, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
   }
@@ -240,6 +270,11 @@ export class EvaluationFormsService {
     if (!isOwner && !isEvaluator && !isReviewer && !isPeer) {
       throw new ForbiddenException('You do not have access to this form');
     }
+    const periodic = form.period.type === 'MANAGER_ONLY';
+    // ولو كان من الموارد البشرية: لا يرى أحدٌ تقييمه الدوري قبل اكتماله
+    if (periodic && isOwner && form.status !== 'COMPLETED') {
+      throw new ForbiddenException('تقييمك الدوري لم يكتمل بعد');
+    }
 
     const { peerAssignments, peerEvaluations, sections, goals, period: fullPeriod, ...fields } = form;
     const { snapshot: rawSnapshot, ...period } = fullPeriod;
@@ -295,7 +330,7 @@ export class EvaluationFormsService {
       ? computeCategoryScores(snapshot, scoresOf('selfScore')).map((c, i) => ({
           category: c.category,
           weight: c.weight,
-          selfScore: c.score,
+          selfScore: periodic ? null : c.score,
           managerScore: managerScores[i].score,
         }))
       : [];
@@ -372,6 +407,7 @@ export class EvaluationFormsService {
   async saveSelfEvaluation(id: string, dto: SaveSelfEvaluationDto, user: CurrentUser) {
     await this.prisma.$transaction(async (tx) => {
       const form = await this.workflow.lockForm(tx, id);
+      this.workflow.assertFull360(form.period);
       await this.assertOwner(form, user);
       if (form.status !== 'PENDING_SELF') {
         throw new BadRequestException('انتهت مرحلة التقييم الذاتي لهذا التقييم');
@@ -397,6 +433,7 @@ export class EvaluationFormsService {
   async submitSelfEvaluation(id: string, user: CurrentUser) {
     const { employeeId, managerUserId } = await this.prisma.$transaction(async (tx) => {
       const form = await this.workflow.lockForm(tx, id);
+      this.workflow.assertFull360(form.period);
       await this.assertOwner(form, user);
       if (form.status !== 'PENDING_SELF') {
         throw new BadRequestException('أُرسل التقييم الذاتي من قبل');
@@ -468,11 +505,27 @@ export class EvaluationFormsService {
   }
 
   async submitManagerEvaluation(id: string, user: CurrentUser) {
-    const { employeeId, peers } = await this.prisma.$transaction(async (tx) => {
+    const { employeeId, peers, completed } = await this.prisma.$transaction(async (tx) => {
       const form = await this.workflow.lockForm(tx, id);
       this.assertManagerStage(form, user);
       const snapshot = this.workflow.requireOpenPeriod(form.period);
       const managerScore = await this.totalOf(tx, id, snapshot, 'managerScore');
+
+      // الدوري ينتهي هنا، ودرجة المدير هي النتيجة كاملة
+      if (form.period.type === 'MANAGER_ONLY') {
+        await tx.evaluationForm.update({
+          where: { id },
+          data: {
+            managerStatus: 'SUBMITTED',
+            managerScore,
+            managerSubmittedAt: new Date(),
+            finalScore: managerScore,
+            finalRating: ratingOf(managerScore),
+            status: 'COMPLETED',
+          },
+        });
+        return { employeeId: form.employeeId, peers: [], completed: true };
+      }
 
       const peers = await this.workflow.resolvePeerUserIds(tx, form.employeeId, user.userId);
       await tx.evaluationPeerAssignment.createMany({
@@ -491,9 +544,10 @@ export class EvaluationFormsService {
           status: 'PEER_EVALUATION',
         },
       });
-      return { employeeId: form.employeeId, peers };
+      return { employeeId: form.employeeId, peers, completed: false };
     });
-    await this.workflow.notifyPeers(id, employeeId, peers);
+    if (completed) await this.workflow.notifyPeriodicCompleted(id, employeeId);
+    else await this.workflow.notifyPeers(id, employeeId, peers);
     return this.findOne(id, user);
   }
 
@@ -511,6 +565,7 @@ export class EvaluationFormsService {
   async remindPeers(id: string) {
     const form = await this.prisma.evaluationForm.findUnique({ where: { id }, include: FORM_INCLUDE });
     if (!form) throw new NotFoundException('التقييم غير موجود');
+    this.workflow.assertFull360(form.period);
     this.workflow.requireOpenPeriod(form.period);
     this.assertPeerStageOverdue(form);
     const pending = form.peerAssignments
@@ -523,6 +578,7 @@ export class EvaluationFormsService {
   async closePeers(id: string, user: CurrentUser) {
     const employeeId = await this.prisma.$transaction(async (tx) => {
       const form = await this.workflow.lockForm(tx, id);
+      this.workflow.assertFull360(form.period);
       this.workflow.requireOpenPeriod(form.period);
       this.assertPeerStageOverdue(form);
       await this.finishPeerStage(tx, id);
@@ -553,6 +609,7 @@ export class EvaluationFormsService {
   async hrReview(id: string, dto: HRReviewDto, user: CurrentUser) {
     const employeeId = await this.prisma.$transaction(async (tx) => {
       const form = await this.workflow.lockForm(tx, id);
+      this.workflow.assertFull360(form.period);
       if (form.status !== 'HR_REVIEW') {
         throw new BadRequestException('التقييم ليس في مرحلة الموارد البشرية');
       }
@@ -590,6 +647,7 @@ export class EvaluationFormsService {
   async gmApproval(id: string, dto: GMApprovalDto, user: CurrentUser) {
     const employeeId = await this.prisma.$transaction(async (tx) => {
       const form = await this.workflow.lockForm(tx, id);
+      this.workflow.assertFull360(form.period);
       if (form.status !== 'GM_APPROVAL') {
         throw new BadRequestException('التقييم ليس في مرحلة المدير التنفيذي');
       }

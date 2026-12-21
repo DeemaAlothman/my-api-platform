@@ -80,8 +80,11 @@ export class EvaluationPeriodsService {
 
   async create(createPeriodDto: CreatePeriodDto) {
     if (!createPeriodDto.code) {
-      const count = await this.prisma.evaluationPeriod.count();
-      createPeriodDto.code = `VTX-EVL-${String(count + 1).padStart(6, '0')}`;
+      // العدّ وحده يعيد رمزاً مستعملاً إن حُذفت فترة سابقة
+      let n = await this.prisma.evaluationPeriod.count();
+      do {
+        createPeriodDto.code = `VTX-EVL-${String(++n).padStart(6, '0')}`;
+      } while (await this.prisma.evaluationPeriod.findUnique({ where: { code: createPeriodDto.code } }));
     }
     // Check if code already exists
     const existing = await this.prisma.evaluationPeriod.findUnique({
@@ -111,7 +114,10 @@ export class EvaluationPeriodsService {
   async update(id: string, updatePeriodDto: UpdatePeriodDto) {
     const period = await this.findOne(id);
 
-    const { categoryWeights, ...fields } = updatePeriodDto;
+    const { categoryWeights, type, ...fields } = updatePeriodDto;
+    if (type && type !== period.type) {
+      throw new BadRequestException('لا يمكن تغيير نوع الفترة بعد إنشائها');
+    }
     const data: any = { ...fields };
 
     let activates = false;
@@ -143,7 +149,7 @@ export class EvaluationPeriodsService {
       if (activates) await this.workflow.ensureSnapshot(tx, id);
       return row;
     });
-    if (activates) await this.workflow.notifySelf({ periodId: id });
+    if (activates) await this.workflow.notifyPeriodStarted(id);
     return updated;
   }
 
@@ -179,7 +185,7 @@ export class EvaluationPeriodsService {
       return tx.evaluationPeriod.update({ where: { id }, data: { status: 'OPEN' } });
     });
     // إعادة الفتح ليست بداية جديدة، فلا يُعاد إشعار الجميع
-    if (!reopened) await this.workflow.notifySelf({ periodId: id });
+    if (!reopened) await this.workflow.notifyPeriodStarted(id);
     return opened;
   }
 
@@ -196,9 +202,9 @@ export class EvaluationPeriodsService {
     });
   }
 
-  // من تُنشأ لهم النماذج: إما موظفون مختارون وإما الكل، ولا يُستنتج «الكل» من اختيار فارغ
-  // أو من حقل بغير اسمه، فإنشاء نماذج للشركة كلها لا يُتراجع عنه من الواجهة.
-  // والطلب بلا جسم يبقى بمعنى «الكل» لأن الواجهة الحالية ترسله هكذا.
+  // من تُنشأ لهم النماذج: موظفون مختارون أو الكل. و«الكل» في الواجهة هو employeeIds فارغة
+  // (أو all: true، أو طلب بلا جسم). وما عدا ذلك يُرفض: حقلٌ بغير اسمه كان سيُنشئ نماذج
+  // للشركة كلها، ولا يُتراجع عن ذلك من الواجهة.
   private resolveSelection(body: unknown): string[] | 'ALL' {
     const bad = (message: string) =>
       new BadRequestException({ code: 'VALIDATION_ERROR', message, details: [] });
@@ -219,8 +225,12 @@ export class EvaluationPeriodsService {
     }
     if (employeeIds === undefined && all === undefined && Object.keys(body).length === 0) return 'ALL';
 
-    if (!Array.isArray(employeeIds) || employeeIds.length === 0) {
-      throw bad('اختر موظفاً واحداً على الأقل، أو اختر الكل');
+    if (!Array.isArray(employeeIds)) {
+      throw bad('أرسل employeeIds للموظفين المختارين، أو قائمة فارغة للكل');
+    }
+    if (employeeIds.length === 0) {
+      if (all === false) throw bad('اختر موظفاً واحداً على الأقل، أو اختر الكل');
+      return 'ALL';
     }
     if (!employeeIds.every((e) => typeof e === 'string' && e.trim() !== '')) {
       throw bad('employeeIds يجب أن تكون قائمة معرّفات موظفين');
@@ -257,13 +267,26 @@ export class EvaluationPeriodsService {
 
     const results = {
       created: 0,
-      skipped: 0,
+      skipped: [] as Array<{
+        employeeId: string;
+        nameAr: string | null;
+        reason: 'ALREADY_EXISTS' | 'NO_DIRECT_MANAGER' | 'NOT_ACTIVE';
+      }>,
       errors: [] as string[],
+    };
+    const names = await this.workflow.employeesByIds(targetEmployeeIds);
+    const skip = (employeeId: string, reason: (typeof results.skipped)[number]['reason']) => {
+      const e = names.get(employeeId);
+      results.skipped.push({
+        employeeId,
+        nameAr: e ? `${e.firstNameAr} ${e.lastNameAr}`.replace(/\s+/g, ' ').trim() : null,
+        reason,
+      });
     };
 
     for (const employeeId of targetEmployeeIds) {
       if (!eligible.has(employeeId)) {
-        results.errors.push(`الموظف ${employeeId} غير موجود أو ليس على رأس عمله`);
+        skip(employeeId, 'NOT_ACTIVE');
         continue;
       }
       try {
@@ -278,7 +301,7 @@ export class EvaluationPeriodsService {
         });
 
         if (existingForm) {
-          results.skipped++;
+          skip(employeeId, 'ALREADY_EXISTS');
           continue;
         }
 
@@ -292,7 +315,15 @@ export class EvaluationPeriodsService {
            LIMIT 1`,
           employeeId,
         )) as Array<{ evaluatorId: string }>;
-        const evaluatorId = managerRows.length > 0 ? managerRows[0].evaluatorId : null;
+        let evaluatorId = managerRows.length > 0 ? managerRows[0].evaluatorId : null;
+        if (period.type === 'MANAGER_ONLY') {
+          // المدير هو المرحلة الوحيدة، فيلزم أن يكون حسابه فعّالاً
+          evaluatorId = await this.workflow.resolveManagerUserId(this.prisma, { employeeId, evaluatorId: null });
+          if (!evaluatorId) {
+            skip(employeeId, 'NO_DIRECT_MANAGER');
+            continue;
+          }
+        }
 
         // Create form with sections
         const form = await this.prisma.evaluationForm.create({
@@ -300,6 +331,7 @@ export class EvaluationPeriodsService {
             periodId: id,
             employeeId,
             evaluatorId,
+            ...this.workflow.initialStage(period.type),
             sections: {
               create: criteriaIds.map((criteriaId) => ({ criteriaId })),
             },
@@ -313,10 +345,11 @@ export class EvaluationPeriodsService {
       }
     }
 
-    if (createdFormIds.length > 0) await this.workflow.notifySelf({ formIds: createdFormIds });
+    if (createdFormIds.length > 0) await this.workflow.notifyFormsCreated(createdFormIds);
 
     return {
       periodId: id,
+      totalForms: results.created,
       ...results,
       total: targetEmployeeIds.length,
     };

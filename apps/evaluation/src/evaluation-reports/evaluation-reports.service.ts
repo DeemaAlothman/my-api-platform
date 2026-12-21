@@ -1,14 +1,23 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
 export class EvaluationReportsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  // المعرّف يدخل في نص الاستعلام، فلا يُقبل فيه إلا حروف المعرّفات
+  private periodCondition(periodId?: string): string {
+    if (!periodId) {
+      return `AND ef."periodId" IN (SELECT id FROM evaluation."EvaluationPeriod" WHERE type = 'FULL_360')`;
+    }
+    if (!/^[\w-]+$/.test(periodId)) throw new BadRequestException('periodId غير صالح');
+    return `AND ef."periodId" = '${periodId}'`;
+  }
+
   // ─── 1. توزيع درجات التقييم ───────────────────────────────────────────────
 
   async gradeDistribution(periodId?: string) {
-    const periodCondition = periodId ? `AND ef."periodId" = '${periodId}'` : '';
+    const periodCondition = this.periodCondition(periodId);
 
     const [byRating, byScore] = await Promise.all([
       this.prisma.$queryRawUnsafe(`
@@ -29,7 +38,7 @@ export class EvaluationReportsService {
           ROUND(AVG("finalScore")::numeric, 2)::text  AS "avgScore",
           MIN("finalScore")::text                     AS "minScore",
           MAX("finalScore")::text                     AS "maxScore"
-        FROM evaluation."EvaluationForm"
+        FROM evaluation."EvaluationForm" ef
         WHERE "finalScore" IS NOT NULL
           AND status = 'COMPLETED'
           ${periodCondition}
@@ -58,7 +67,7 @@ export class EvaluationReportsService {
   // ─── 2. مقارنة أداء الأقسام ───────────────────────────────────────────────
 
   async departmentComparison(periodId?: string) {
-    const periodCondition = periodId ? `AND ef."periodId" = '${periodId}'` : '';
+    const periodCondition = this.periodCondition(periodId);
 
     const rows = (await this.prisma.$queryRawUnsafe(`
       SELECT
@@ -101,7 +110,7 @@ export class EvaluationReportsService {
   // ─── 3. الموظفون الحاصلون على توصيات ─────────────────────────────────────
 
   async recommendations(periodId?: string) {
-    const periodCondition = periodId ? `AND ef."periodId" = '${periodId}'` : '';
+    const periodCondition = this.periodCondition(periodId);
 
     const rows = (await this.prisma.$queryRawUnsafe(`
       SELECT

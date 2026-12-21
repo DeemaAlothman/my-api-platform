@@ -1,4 +1,5 @@
-import { IsString, IsDateString, IsOptional, IsBoolean, Allow } from 'class-validator';
+import { IsString, IsDateString, IsOptional, IsBoolean, IsIn, Allow } from 'class-validator';
+import { PERIOD_TYPES } from './create-period.dto';
 
 export class UpdatePeriodDto {
   @IsString()
@@ -16,6 +17,11 @@ export class UpdatePeriodDto {
   @IsDateString()
   @IsOptional()
   endDate?: string;
+
+  // مقبول إن طابق النوع الحالي، لأن الواجهة قد ترسل الفترة كاملة
+  @IsIn(PERIOD_TYPES, { message: 'type يجب أن يكون FULL_360 أو MANAGER_ONLY' })
+  @IsOptional()
+  type?: (typeof PERIOD_TYPES)[number];
 
   @IsBoolean()
   @IsOptional()

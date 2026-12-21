@@ -18,6 +18,7 @@ model EvaluationPeriod {
   startDate   DateTime @db.Date
   endDate     DateTime @db.Date
   status      PeriodStatus @default(DRAFT)
+  type        EvaluationPeriodType @default(FULL_360)
   isActive    Boolean  @default(true)
   categoryWeights Json? // { PERFORMANCE, SKILLS, BEHAVIOR } ومجموعها 100
   createdAt   DateTime @default(now())
@@ -25,6 +26,13 @@ model EvaluationPeriod {
 
   forms       EvaluationForm[]
   snapshot    EvaluationPeriodSnapshot?
+
+  @@schema("evaluation")
+}
+
+enum EvaluationPeriodType {
+  FULL_360      // ذاتي ثم مدير ثم زملاء ثم موارد بشرية ثم تنفيذي
+  MANAGER_ONLY  // الدوري: المدير المباشر فقط
 
   @@schema("evaluation")
 }

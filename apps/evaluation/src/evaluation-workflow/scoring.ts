@@ -21,7 +21,12 @@ export interface FinalWeights {
   hr: number;
 }
 
-export const FINAL_WEIGHTS: FinalWeights = { self: 20, manager: 40, peer: 30, hr: 10 };
+export type PeriodType = 'FULL_360' | 'MANAGER_ONLY';
+
+export const FINAL_WEIGHTS: Record<PeriodType, FinalWeights> = {
+  FULL_360: { self: 20, manager: 40, peer: 30, hr: 10 },
+  MANAGER_ONLY: { self: 0, manager: 100, peer: 0, hr: 0 },
+};
 
 export interface ScoringSnapshot {
   categoryWeights: CategoryWeights;
