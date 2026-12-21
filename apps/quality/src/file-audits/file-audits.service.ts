@@ -6,6 +6,7 @@ import { PrismaService } from '../core/prisma.service';
 import { lockUser, oneMinuteAgo } from '../core/tx.util';
 import { ObservationsService } from '../observations/observations.service';
 import { APPOINTMENT_TYPES } from './appointment-types';
+import { CaseLink, resolveCases } from './case-links';
 import { FileAuditsQueryDto, ReviewFileDto } from './file-audits.dto';
 
 const DEPARTMENT_NAMES: Record<AuditDepartment, string> = {
@@ -83,7 +84,8 @@ export class FileAuditsService {
       this.prisma.$queryRaw<Array<{ total: number }>>`
         SELECT count(*)::int AS total FROM (${this.appointmentFiles()}) x WHERE ${where}`,
     ]);
-    return paged(rows.map((r) => this.present(r)), totals[0].total, q);
+    const links = await resolveCases(this.prisma, rows);
+    return paged(rows.map((r) => this.present(r, links.get(r.fileId)!)), totals[0].total, q);
   }
 
   async review(fileId: string, dto: ReviewFileDto, user: any) {
@@ -145,7 +147,8 @@ export class FileAuditsService {
           select: { id: true, number: true, status: true, description: true, createdAt: true },
         })
       : [];
-    return { ...this.present(file), observations };
+    const links = await resolveCases(this.prisma, [file]);
+    return { ...this.present(file, links.get(file.fileId)!), observations };
   }
 
   private async findFile(fileId: string) {
@@ -154,9 +157,10 @@ export class FileAuditsService {
     return rows[0];
   }
 
-  private present(r: FileRow) {
+  private present(r: FileRow, link: CaseLink) {
     return {
       ...r,
+      ...link,
       departmentName: DEPARTMENT_NAMES[r.department],
       appointmentTypeName: typeName(r.appointmentType),
       reason: typeName(r.appointmentType),
