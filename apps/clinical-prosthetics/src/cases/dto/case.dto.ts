@@ -312,6 +312,11 @@ export class ListCasesQueryDto {
   @IsOptional() @IsDateString()
   deliveredTo?: string;
 
+  // عدد الأطراف المسلَّمة في التسليم النهائي — مطابقة تامة
+  @IsOptional() @IsInt() @Min(0)
+  @Transform(({ value }) => (value === undefined || value === '' ? undefined : Number(value)))
+  deliveredLimbsCount?: number;
+
   // true: الحالات الناقصة فقط | false: المكتملة فقط | غائب: الكل
   @IsOptional() @IsBoolean()
   @Transform(({ value }) => value === true || value === 'true')

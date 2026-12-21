@@ -465,7 +465,7 @@ export class CasesService {
   }
 
   async findAll(query: ListCasesQueryDto) {
-    const { page = 1, limit = 20, patientId, status, amputationType, prosthetistId, deliveredFrom, deliveredTo, hasMissingFields, pendingApprovals } = query as any;
+    const { page = 1, limit = 20, patientId, status, amputationType, prosthetistId, deliveredFrom, deliveredTo, deliveredLimbsCount, hasMissingFields, pendingApprovals } = query as any;
     const skip = (page - 1) * limit;
     const where: any = { deletedAt: null };
     if (patientId) where.patientId = patientId;
@@ -480,13 +480,16 @@ export class CasesService {
     if (pendingApprovals === true) {
       where.AND = [...(where.AND ?? []), CasesService.pendingApprovalsWhere()];
     }
+    const finalDelivery: any = {};
+    if (deliveredLimbsCount !== undefined) finalDelivery.deliveredLimbsCount = deliveredLimbsCount;
     if (deliveredFrom || deliveredTo) {
       const inspectionDate: any = {};
       if (deliveredFrom) inspectionDate.gte = new Date(deliveredFrom);
       // شامل ليوم "إلى" كامل
       if (deliveredTo) inspectionDate.lt = new Date(new Date(deliveredTo).getTime() + 86_400_000);
-      where.finalDelivery = { is: { inspectionDate } };
+      finalDelivery.inspectionDate = inspectionDate;
     }
+    if (Object.keys(finalDelivery).length) where.finalDelivery = { is: finalDelivery };
 
     const [items, total] = await Promise.all([
       this.prisma.prostheticsCase.findMany({
@@ -497,7 +500,7 @@ export class CasesService {
           lowerAssessment: { select: { id: true, side: true, examinedAt: true } },
           committeeReview: { select: { id: true, finalDecision: true, doctorOpinion: true } },
           finalEvaluation: CasesService.PENDING_APPROVALS_INCLUDE.finalEvaluation,
-          finalDelivery: { select: { inspectionDate: true } },
+          finalDelivery: { select: { inspectionDate: true, deliveredLimbsCount: true } },
         },
       }),
       this.prisma.prostheticsCase.count({ where }),
@@ -508,6 +511,7 @@ export class CasesService {
       ...i,
       patient: nameMap[i.patientId] ?? null,
       finalDeliveryDate: finalDelivery?.inspectionDate ? finalDelivery.inspectionDate.toISOString().slice(0, 10) : null,
+      deliveredLimbsCount: finalDelivery?.deliveredLimbsCount ?? null,
       pendingApprovals: CasesService.pendingApprovalsOf({ ...i, finalEvaluation }),
     }));
     return { items: enriched, total, page, limit };
@@ -709,12 +713,14 @@ export class CasesService {
         committeeReview: { select: { finalDecision: true, doctorOpinion: true } },
         finalEvaluation: CasesService.PENDING_APPROVALS_INCLUDE.finalEvaluation,
         delivery: { select: { deliveryDate: true } },
+        finalDelivery: { select: { deliveredLimbsCount: true } },
       },
     });
     const nameMap = await this.resolvePatientNames(items.map((i) => i.patientId));
     // قائمةُ المعالج لا تأخذ فلاتر، فتُرشَّح في الواجهة على هذه العلامة
-    return items.map(({ finalEvaluation, ...i }) => ({
+    return items.map(({ finalEvaluation, finalDelivery, ...i }) => ({
       ...i,
+      deliveredLimbsCount: finalDelivery?.deliveredLimbsCount ?? null,
       patient: i.patientId ? (nameMap[i.patientId] ?? null) : null,
       pendingApprovals: CasesService.pendingApprovalsOf({ ...i, finalEvaluation }),
     }));
@@ -1092,10 +1098,10 @@ export class CasesService {
   // ── Committee ─────────────────────────────────────────────────────────────
 
   async submitCommitteeOpinion(caseId: string, dto: CommitteeOpinionDto, userId: string) {
-    await this.findCaseOrThrow(caseId);
+    const { isReopened } = await this.findCaseOrThrow(caseId);
     await this.autoAdvanceStatus(caseId, 'COMMITTEE_REVIEW'); // تمت المعاينة
 
-    // قفل الرأي: لا يمكن تعديله بعد تقديمه
+    // قفل الرأي: لا يمكن تعديله بعد تقديمه، إلا في حالة أُعيد فتحها (القديم يُحفظ في case_events)
     const opinionFieldByRole: Record<string, string> = {
       PROSTHETIST:     'prosthetistOpinion',
       PHYSIOTHERAPIST: 'physiotherapistOpinion',
@@ -1104,7 +1110,7 @@ export class CasesService {
       EXPERT:          'expertOpinion',
     };
     const opinionField = opinionFieldByRole[dto.role];
-    if (opinionField) {
+    if (opinionField && !isReopened) {
       const existing = await this.prisma.committeeReview.findUnique({ where: { caseId } });
       if (existing && (existing as any)[opinionField]) {
         throw new ConflictException('لا يمكن تعديل الرأي بعد تقديمه');
@@ -1776,10 +1782,10 @@ export class CasesService {
   }
 
   async updateBalanceAssessmentForm(caseId: string, formId: string, dto: BalanceAssessmentFormDto) {
-    await this.findCaseOrThrow(caseId);
+    const { isReopened } = await this.findCaseOrThrow(caseId);
     const form = await this.prisma.balanceAssessmentForm.findFirst({ where: { id: formId, caseId } });
     if (!form) throw new NotFoundException('Balance assessment form not found');
-    if ((form as any).isSaved) throw new BadRequestException('النموذج محفوظ ولا يمكن تعديله');
+    if ((form as any).isSaved && !isReopened) throw new BadRequestException('النموذج محفوظ ولا يمكن تعديله');
     return this.prisma.balanceAssessmentForm.update({
       where: { id: formId },
       data: {
@@ -2014,7 +2020,8 @@ export class CasesService {
     // ثانٍ يُرفض بـ 400 يترك المرحلة DELIVERED خلفه — وهي مرحلة تقفل الحالة.
     await this.autoAdvanceStatus(caseId, 'DELIVERED');
 
-    if (prosthCase.patientId) {
+    // حالة كانت مسلَّمة أصلاً: هذا استكمال بيانات قديمة لا تسليم جديد، فلا استبيان
+    if (prosthCase.patientId && prosthCase.status !== 'DELIVERED') {
       this.notifySalesRepsForSurvey(prosthCase.patientId, 'PROSTHETICS', caseId).catch(() => {});
     }
 
@@ -2411,7 +2418,7 @@ export class CasesService {
 
   async addCaseTreatmentProgram(caseId: string, dto: CaseTreatmentProgramDto) {
     const c = await this.findCaseOrThrow(caseId);
-    if (c.status === 'DELIVERED') throw new BadRequestException('لا يمكن إضافة جلسات بعد إتمام التسليم النهائي');
+    if (c.status === 'DELIVERED' && !c.isReopened) throw new BadRequestException('لا يمكن إضافة جلسات بعد إتمام التسليم النهائي');
     return this.prisma.caseTreatmentProgram.create({
       data: {
         caseId,
@@ -2699,9 +2706,9 @@ export class CasesService {
   }
 
   async patchFinalEvaluation(caseId: string, dto: any, userId: string, userName: string | null) {
-    await this.findCaseOrThrow(caseId);
+    const { isReopened } = await this.findCaseOrThrow(caseId);
     const existing = await this.prisma.finalEvaluation.findUnique({ where: { caseId } });
-    if (existing?.medicalDirectorSignedAt) {
+    if (existing?.medicalDirectorSignedAt && !isReopened) {
       throw new ConflictException({ code: 'EVALUATION_LOCKED', message: 'Final evaluation is locked after director sign' });
     }
     const now = new Date();
@@ -2743,14 +2750,14 @@ export class CasesService {
     if (dto.managerNotes         !== undefined) data.managerNotes         = dto.managerNotes;
     if (dto.patientFileComplete  !== undefined) data.patientFileComplete  = dto.patientFileComplete;
     if (Object.keys(data).length === 0) {
-      return existing ? { ...existing, isLocked: !!existing.medicalDirectorSignedAt } : null;
+      return existing ? { ...existing, isLocked: !!existing.medicalDirectorSignedAt && !isReopened } : null;
     }
     const result = await this.prisma.finalEvaluation.upsert({
       where: { caseId },
       create: { caseId, ...data },
       update: data,
     });
-    return { ...result, isLocked: !!result.medicalDirectorSignedAt };
+    return { ...result, isLocked: !!result.medicalDirectorSignedAt && !isReopened };
   }
 
   /** أقسامُ الرأي في التقييم النهائي — لكلٍّ `…By` و`…ByName` و`…At`. */
@@ -2760,11 +2767,11 @@ export class CasesService {
   ] as const;
 
   async getFinalEvaluation(caseId: string) {
-    await this.findCaseOrThrow(caseId);
+    const { isReopened } = await this.findCaseOrThrow(caseId);
     const record = await this.prisma.finalEvaluation.findUnique({ where: { caseId } });
     if (!record) return null;
     const withNames = await this.resolveOpinionNames(record);
-    return { ...withNames, isLocked: !!record.medicalDirectorSignedAt };
+    return { ...withNames, isLocked: !!record.medicalDirectorSignedAt && !isReopened };
   }
 
   /**
@@ -3273,10 +3280,10 @@ export class CasesService {
   }
 
   async updateGaitAnalysisForm(caseId: string, formId: string, dto: GaitAnalysisFormDto) {
-    await this.findCaseOrThrow(caseId);
+    const { isReopened } = await this.findCaseOrThrow(caseId);
     const form = await this.prisma.gaitAnalysisForm.findFirst({ where: { id: formId, caseId } });
     if (!form) throw new NotFoundException('Gait analysis form not found');
-    if ((form as any).isSaved) throw new BadRequestException('النموذج محفوظ ولا يمكن تعديله');
+    if ((form as any).isSaved && !isReopened) throw new BadRequestException('النموذج محفوظ ولا يمكن تعديله');
     return this.prisma.gaitAnalysisForm.update({
       where: { id: formId },
       data: {

@@ -15,6 +15,11 @@ export const META_KEYS = ['partName', 'partCode', 'quantity', 'consumableName', 
 export const SENSITIVE = /password|token|secret|otp|signature|base64/i;
 const IGNORED_DIFF_KEYS = new Set(['id', 'caseId', 'createdAt', 'updatedAt', 'limbSavedAt', 'romSavedAt']);
 const MAX_VALUE_LEN = 1000;
+// مسارات POST تكتب فوق سجل موجود، فتحتاج القيمة القديمة كالتعديل
+const OVERWRITING_POSTS = new Set([
+  'committee/opinion', 'committee/sign', 'final-evaluation', 'final-evaluation/director-sign',
+  'gait-analysis', 'treatment-plan', 'prosthetic-delivery', 'delivery',
+]);
 
 export type Route = {
   caseId: string; parts: string[]; side?: string; subId?: string;
@@ -89,16 +94,23 @@ export class CaseEventsInterceptor implements NestInterceptor {
 
   // يحدد السجل الذي يعدّله كل مسار تعديل — قراءة فقط
   private snapshotLoader(method: string, r: Route): (() => Promise<any>) | null {
-    if (method !== 'PUT' && method !== 'PATCH') return null;
+    const key = r.parts.join('/');
+    if (method !== 'PUT' && method !== 'PATCH' && !(method === 'POST' && OVERWRITING_POSTS.has(key))) return null;
     const p = this.prisma as any;
     const { caseId, side, subId } = r;
-    switch (r.parts.join('/')) {
+    switch (key) {
       case '':                               return () => p.prostheticsCase.findUnique({ where: { id: caseId } });
       case 'assessment-upper':               return side ? () => p.upperLimbAssessment.findFirst({ where: { caseId, side }, orderBy: { examinedAt: 'desc' } }) : null;
       case 'assessment-lower':               return side ? () => p.lowerLimbAssessment.findFirst({ where: { caseId, side }, orderBy: { examinedAt: 'desc' } }) : null;
+      case 'committee/opinion':
+      case 'committee/sign':
       case 'committee/decide':
       case 'committee/assign':               return () => p.committeeReview.findUnique({ where: { caseId } });
       case 'gait-analysis':                  return () => p.gaitAnalysis.findUnique({ where: { caseId } });
+      case 'treatment-plan':                 return () => p.treatmentPlan.findUnique({ where: { caseId } });
+      case 'prosthetic-delivery':            return () => p.prostheticDeliveryForm.findUnique({ where: { caseId } });
+      case 'delivery':                       return () => p.delivery.findUnique({ where: { caseId } });
+      case 'final-evaluation/director-sign':
       case 'final-evaluation':               return () => p.finalEvaluation.findUnique({ where: { caseId } });
       case 'final-delivery':                 return () => p.finalDeliveryForm.findUnique({ where: { caseId } });
       case 'treatment-programs':             return subId ? () => p.caseTreatmentProgram.findFirst({ where: { id: subId, caseId } }) : null;
@@ -129,17 +141,20 @@ export class CaseEventsInterceptor implements NestInterceptor {
     if (Array.isArray(req.body)) metadata.count = req.body.length;
     if (Array.isArray(body.items)) metadata.count = body.items.length;
 
+    const c = await this.prisma.prostheticsCase.findUnique({ where: { id: caseId }, select: { status: true, isReopened: true } });
+    if (!c) return;
+
     // القيمة القديمة ← الجديدة (للتعديلات فقط)
     if (loader && before) {
       const after = await Promise.resolve().then(loader).catch(() => null);
       if (after) {
-        const changes = this.diff(before, after, fields);
+        // حقول جسم الرأي (opinion/role) غير أسماء أعمدته، فيُقارَن السجل كله
+        const compared = route.parts.join('/') === 'committee/opinion' ? [] : fields;
+        // الحالة المعاد فتحها يُعدَّل فيها ما كان مقفلاً، فتُحفظ قيمه القديمة كاملة
+        const changes = this.diff(before, after, compared, c.isReopened ? Infinity : MAX_VALUE_LEN);
         if (changes.length) metadata.changes = changes;
       }
     }
-
-    const c = await this.prisma.prostheticsCase.findUnique({ where: { id: caseId }, select: { status: true } });
-    if (!c) return;
 
     await this.prisma.caseEvent.create({
       data: {
@@ -155,23 +170,24 @@ export class CaseEventsInterceptor implements NestInterceptor {
   }
 
   // الحقول المرسلة (أو كل الحقول إن لم يُرسل شيء) التي تغيّرت فعلاً بين قبل وبعد
-  private diff(before: Record<string, any>, after: Record<string, any>, fields: string[]) {
-    const keys = (fields.length ? fields : Object.keys(after))
+  private diff(before: Record<string, any>, after: Record<string, any>, fields: string[], maxLen: number) {
+    // كاتب الرأي وتاريخه يتبدّلان مع نصه، فيُحفظان معه
+    const keys = (fields.length ? fields.flatMap((f) => [f, `${f}By`, `${f}ByName`, `${f}At`]) : Object.keys(after))
       .filter((k) => k in after && !IGNORED_DIFF_KEYS.has(k) && !SENSITIVE.test(k));
     const out: Array<{ field: string; oldValue: any; newValue: any }> = [];
     for (const k of keys) {
-      const o = this.normalize(before[k]);
-      const n = this.normalize(after[k]);
+      const o = this.normalize(before[k], maxLen);
+      const n = this.normalize(after[k], maxLen);
       if (JSON.stringify(o) !== JSON.stringify(n)) out.push({ field: k, oldValue: o, newValue: n });
     }
     return out;
   }
 
-  private normalize(v: any): any {
+  private normalize(v: any, maxLen: number): any {
     if (v === undefined) return null;
     if (v instanceof Date) return v.toISOString();
     const s = JSON.stringify(v);
-    if (s && s.length > MAX_VALUE_LEN) return { truncated: true, length: s.length };
+    if (s && s.length > maxLen) return { truncated: true, length: s.length };
     return v;
   }
 }
