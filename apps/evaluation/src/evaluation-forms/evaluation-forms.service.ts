@@ -135,9 +135,14 @@ export class EvaluationFormsService {
 
   // ─── العرض ───────────────────────────────────────────────────────────────
 
+  /**
+   * بلا periodId: كل نماذج الموظف مصفوفةً، الأحدث أولاً، و[] إن لم يوجد شيء.
+   * مع periodId: نموذج تلك الفترة كائناً كما كان، و404 إن لم يوجد.
+   */
   async getMyForm(user: CurrentUser, periodId?: string) {
     const employeeId = await this.workflow.employeeIdOf(user.userId);
     if (!employeeId) {
+      if (!periodId) return [];
       throw new NotFoundException('No employee record found for your account');
     }
 
@@ -147,6 +152,12 @@ export class EvaluationFormsService {
       ...(periodId ? { periodId } : {}),
       NOT: { period: { type: 'MANAGER_ONLY' }, status: { not: 'COMPLETED' } },
     };
+    if (!periodId) {
+      const forms = await this.prisma.evaluationForm.findMany({
+        where, include: FORM_INCLUDE, orderBy: { createdAt: 'desc' },
+      });
+      return Promise.all(forms.map((f) => this.present(f, user, employeeId)));
+    }
     const newest = { include: FORM_INCLUDE, orderBy: { createdAt: 'desc' } } as const;
     // قد تتزامن الفترات: ما ينتظر تقييم الموظف لنفسه يسبق نتيجةً دورية أحدث منه
     const form =
