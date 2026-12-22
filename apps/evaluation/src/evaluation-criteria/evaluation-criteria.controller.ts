@@ -8,6 +8,7 @@ import {
   Delete,
   Query,
   UseGuards,
+  BadRequestException,
 } from '@nestjs/common';
 import { EvaluationCriteriaService } from './evaluation-criteria.service';
 import { CreateCriteriaDto } from './dto/create-criteria.dto';
@@ -21,8 +22,12 @@ export class EvaluationCriteriaController {
   constructor(private readonly criteriaService: EvaluationCriteriaService) {}
 
   @Get()
-  findAll(@Query('category') category?: string) {
-    return this.criteriaService.findAll(category);
+  // بلا isActive ترجع كل المعايير، المفعّلة والمعطّلة
+  findAll(@Query('category') category?: string, @Query('isActive') isActive?: string) {
+    if (isActive !== undefined && isActive !== 'true' && isActive !== 'false') {
+      throw new BadRequestException('isActive تقبل true أو false فقط');
+    }
+    return this.criteriaService.findAll(category, isActive === undefined ? undefined : isActive === 'true');
   }
 
   @Get(':id')

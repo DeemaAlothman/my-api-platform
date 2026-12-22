@@ -34,6 +34,12 @@ export class EvaluationFormsController {
     return this.formsService.getMyForm(user, periodId);
   }
 
+  // كل نماذج الموظف (360 والدوري)، وقائمة فارغة إن لم يوجد شيء
+  @Get('my/history')
+  getMyForms(@User() user: CurrentUser) {
+    return this.formsService.getMyForms(user);
+  }
+
   @Get('pending-my-review')
   getPendingMyReview(@User() user: CurrentUser) {
     return this.formsService.getPendingMyReview(user);

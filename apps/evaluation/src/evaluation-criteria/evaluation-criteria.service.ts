@@ -11,8 +11,9 @@ import { UpdateCriteriaDto } from './dto/update-criteria.dto';
 export class EvaluationCriteriaService {
   constructor(private prisma: PrismaService) {}
 
-  async findAll(category?: string) {
+  async findAll(category?: string, isActive?: boolean) {
     const where: any = {};
+    if (isActive !== undefined) where.isActive = isActive;
 
     if (category) {
       where.category = category;

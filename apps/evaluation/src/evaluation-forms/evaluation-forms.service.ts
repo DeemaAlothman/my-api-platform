@@ -162,6 +162,41 @@ export class EvaluationFormsService {
     return this.present(form, user, employeeId);
   }
 
+  /**
+   * كل نماذج الموظف، الأحدث أولاً، وتُفتح كل واحدة بـ /my?periodId= أو /:id.
+   * بنفس قاعدة /my: الدوري لا يظهر قبل اكتماله، والنتيجة لا تظهر قبل الاكتمال.
+   */
+  async getMyForms(user: CurrentUser) {
+    const employeeId = await this.workflow.employeeIdOf(user.userId);
+    if (!employeeId) return [];
+
+    const forms = await this.prisma.evaluationForm.findMany({
+      where: {
+        employeeId,
+        NOT: { period: { type: 'MANAGER_ONLY' }, status: { not: 'COMPLETED' } },
+      },
+      select: {
+        id: true, periodId: true, status: true, createdAt: true,
+        finalScore: true, finalRating: true, managerSubmittedAt: true, gmApprovedAt: true,
+        period: {
+          select: { id: true, code: true, nameAr: true, type: true, status: true, startDate: true, endDate: true },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return forms.map(({ finalScore, finalRating, managerSubmittedAt, gmApprovedAt, ...f }) => {
+      const completed = f.status === 'COMPLETED';
+      const completedAt = f.period.type === 'MANAGER_ONLY' ? managerSubmittedAt : gmApprovedAt;
+      return {
+        ...f,
+        finalScore: completed ? finalScore : null,
+        finalRating: completed ? finalRating : null,
+        completedAt: completed ? completedAt : null,
+      };
+    });
+  }
+
   async findAll(
     user: CurrentUser,
     filters?: {
