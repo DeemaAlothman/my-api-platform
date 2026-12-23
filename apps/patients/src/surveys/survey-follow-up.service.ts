@@ -3,12 +3,20 @@ import { PERMISSIONS } from '@shared/constants/permissions.constants';
 import { PrismaService } from '../prisma/prisma.service';
 import { SurveyFollowUpDto, SurveySentimentDto } from './dto/follow-up.dto';
 
-// الخطوة الوحيدة المسموحة من كل حالة
-const NEXT: Record<string, string | null> = {
-  NONE: 'NEEDS_CONTACT',
-  NEEDS_CONTACT: 'CUSTOMER_SERVICE',
-  CUSTOMER_SERVICE: 'CONTACTED',
-  CONTACTED: null,
+// الخطوات المسموحة من كل حالة. REVIEWED («تم الاطلاع») من البداية فقط، وهي نهائية مثل CONTACTED
+const NEXT: Record<string, string[]> = {
+  NONE: ['NEEDS_CONTACT', 'REVIEWED'],
+  NEEDS_CONTACT: ['CUSTOMER_SERVICE'],
+  CUSTOMER_SERVICE: ['CONTACTED'],
+  CONTACTED: [],
+  REVIEWED: [],
+};
+
+const DEPT_AR: Record<string, string> = {
+  PROSTHETICS: 'الأطراف الصناعية',
+  PODIATRY: 'فيتافوت',
+  PHYSIO: 'العلاج الفيزيائي',
+  ORTHOTICS: 'المقومات',
 };
 
 @Injectable()
@@ -20,13 +28,13 @@ export class SurveyFollowUpService {
   async advance(id: string, dto: SurveyFollowUpDto, userId: string) {
     const survey = await this.prisma.patientSurvey.findUnique({
       where: { id },
-      select: { followUpStatus: true, customerName: true },
+      select: { followUpStatus: true, customerName: true, department: true },
     });
     if (!survey) throw new NotFoundException({ code: 'SURVEY_NOT_FOUND', message: 'الاستبيان غير موجود' });
 
     const current = survey.followUpStatus;
-    const allowed = NEXT[current ?? 'NONE'] ?? null;
-    if (dto.status !== allowed) throw this.invalidTransition(current, dto.status, allowed);
+    const allowed = NEXT[current ?? 'NONE'] ?? [];
+    if (!allowed.includes(dto.status)) throw this.invalidTransition(current, dto.status, allowed);
     if (dto.status === 'CONTACTED' && !dto.note) {
       throw new BadRequestException({ code: 'FOLLOW_UP_NOTE_REQUIRED', message: 'اكتب شو صار مع المريض' });
     }
@@ -37,13 +45,15 @@ export class SurveyFollowUpService {
         where: { id, followUpStatus: current },
         data: { followUpStatus: dto.status, ...(dto.note && { followUpNote: dto.note }) },
       });
-      if (!count) throw this.invalidTransition(null, dto.status, null);
+      if (!count) throw this.invalidTransition(null, dto.status, []);
       await tx.surveyFollowUp.create({
         data: { surveyId: id, status: dto.status, note: dto.note, byUserId: userId },
       });
     });
 
-    if (dto.status === 'CUSTOMER_SERVICE') await this.notifyCustomerService(id, survey.customerName, userId);
+    if (dto.status === 'CUSTOMER_SERVICE') {
+      await this.notifyCustomerService(id, survey.customerName, String(survey.department), dto.note, userId);
+    }
   }
 
   async setSentiment(id: string, dto: SurveySentimentDto) {
@@ -58,7 +68,7 @@ export class SurveyFollowUpService {
     });
   }
 
-  private invalidTransition(current: string | null, requested: string, allowed: string | null) {
+  private invalidTransition(current: string | null, requested: string, allowed: string[]) {
     return new ConflictException({
       code: 'INVALID_FOLLOW_UP_TRANSITION',
       message: 'هذا الانتقال غير مسموح، حدّث الصفحة لترى الحالة الحالية',
@@ -67,14 +77,19 @@ export class SurveyFollowUpService {
   }
 
   // فشل الإشعار لا يُفشل المتابعة: الحالة حُفظت قبله
-  private async notifyCustomerService(surveyId: string, customerName: string, actorUserId: string) {
+  // يصل لأصحاب صلاحية خدمة العملاء، ما عدا من قام بالتحويل
+  private async notifyCustomerService(
+    surveyId: string, customerName: string, department: string, note: string | undefined, actorUserId: string,
+  ) {
     try {
       const link = `/clinic/surveys?surveyId=${surveyId}`;
-      const message = `استبيان المريض ${customerName.trim().replace(/\s+/g, ' ')} تحوّل لخدمة العملاء وبانتظار التواصل`;
+      const name = customerName.trim().replace(/\s+/g, ' ');
+      const message = `استبيان ${name} (${DEPT_AR[department] ?? department}) تحوّل لخدمة العملاء وبانتظار التواصل`
+        + (note ? `\nملاحظة التحويل: ${note}` : '');
       await this.prisma.$executeRawUnsafe(
         `INSERT INTO users.notifications
            (id, "userId", type, "titleAr", "titleEn", "messageAr", "messageEn", "isRead", "data", "createdAt")
-         SELECT gen_random_uuid(), x.id, 'GENERAL', 'استبيان بانتظار خدمة العملاء', 'Survey needs customer service',
+         SELECT gen_random_uuid(), x.id, 'GENERAL', 'استبيان محوّل لخدمة العملاء', 'Survey sent to customer service',
                 $1, $1, false, $2::jsonb, NOW()
          FROM (SELECT DISTINCT u.id
                FROM users.users u
@@ -85,7 +100,7 @@ export class SurveyFollowUpService {
                WHERE p.name = $3 AND u."deletedAt" IS NULL AND u.id <> $4) x`,
         message,
         JSON.stringify({ type: 'SURVEY_CUSTOMER_SERVICE', surveyId, link, detailLink: link }),
-        PERMISSIONS.CLINIC_PATIENTS.SURVEYS_FOLLOW_UP,
+        PERMISSIONS.CLINIC_PATIENTS.SURVEYS_CUSTOMER_SERVICE,
         actorUserId,
       );
     } catch (e: any) {

@@ -317,7 +317,7 @@ model PatientSurvey {
   sentimentAttempts  Int       @default(0)
   sentimentRetryAt   DateTime?
 
-  // إجراء المتابعة: null → NEEDS_CONTACT → CUSTOMER_SERVICE → CONTACTED
+  // إجراء المتابعة: null → NEEDS_CONTACT → CUSTOMER_SERVICE → CONTACTED، أو null → REVIEWED («تم الاطلاع»، نهائية)
   followUpStatus String?
   followUpNote   String?          @db.Text
   followUps      SurveyFollowUp[]

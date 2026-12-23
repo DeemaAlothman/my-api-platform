@@ -341,7 +341,7 @@ export class SurveysService {
     }
     if (query.followUpStatus) {
       where.followUpStatus = this.filterValue(
-        'followUpStatus', query.followUpStatus, ['NEEDS_CONTACT', 'CUSTOMER_SERVICE', 'CONTACTED'],
+        'followUpStatus', query.followUpStatus, ['NEEDS_CONTACT', 'CUSTOMER_SERVICE', 'CONTACTED', 'REVIEWED'],
       );
     }
     if (query.overallPercentBelow) {

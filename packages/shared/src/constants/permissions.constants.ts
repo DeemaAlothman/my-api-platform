@@ -265,6 +265,7 @@ export const PERMISSIONS = {
     SURVEYS_CREATE:   'clinic.patients.surveys.create',
     SURVEYS_VIEW:     'clinic.patients.surveys.view',
     SURVEYS_FOLLOW_UP: 'clinic.patients.surveys.follow_up', // إجراء المتابعة وتصحيح تصنيف الملاحظة
+    SURVEYS_CUSTOMER_SERVICE: 'clinic.patients.surveys.customer_service', // يصله إشعار كلما تحوّل استبيان لخدمة العملاء
   },
   CLINIC_PROSTHETICS: {
     CASE_VIEW:         'clinic.prosthetics.case.view',
