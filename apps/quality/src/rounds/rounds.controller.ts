@@ -9,6 +9,7 @@ import { Permission, PERMISSIONS, PermissionsGuard } from '@shared';
 import { filePath, roundAttachmentOptions } from './round-files.config';
 import { ChecklistQueryDto, CreateRoundDto, RoundsQueryDto } from './rounds.dto';
 import { RoundsService } from './rounds.service';
+import { PageQueryDto } from '../core/dto';
 
 const Q = PERMISSIONS.QUALITY;
 
@@ -28,6 +29,13 @@ export class RoundsController {
   @Permission(Q.ROUNDS_READ, Q.ROUNDS_CREATE)
   specializedSections() {
     return this.service.specializedSections();
+  }
+
+  // سطر لكل موظف اختير ببند «الأشخاص غير الملتزمين» بأي جولة
+  @Get('non-compliant')
+  @Permission(Q.ROUNDS_READ)
+  nonCompliant(@Query() q: PageQueryDto) {
+    return this.service.nonCompliant(q);
   }
 
   @Get()

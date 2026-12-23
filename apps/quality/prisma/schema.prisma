@@ -268,8 +268,9 @@ model Complaint {
   id            String   @id @default(uuid())
   number        String   @unique
   complaintDate DateTime @db.Date
-  source        String
-  description   String
+  // اختياريان: يكفي المريض لتسجيل الشكوى
+  source        String?
+  description   String?
 
   // فارغ = شخص غير مسجَّل كمريض، والاسم والهاتف مكتوبان يدوياً
   patientId     String?
@@ -320,5 +321,36 @@ model ComplaintEvent {
 
   @@index([complaintId, createdAt])
   @@map("complaint_events")
+  @@schema("quality")
+}
+
+enum SuggestionStatus {
+  UNDER_STUDY
+  IMPLEMENTED
+
+  @@schema("quality")
+}
+
+// مقترح موظف لحل مشكلة. صاحبه يُؤخذ من حسابه، وملاحظة الجودة وحالته لفريق الجودة.
+model Suggestion {
+  id                  String           @id @default(uuid())
+  number              String           @unique
+  employeeId          String?
+  employeeName        String?
+  createdBy           String
+  problem             String
+  proposal            String
+  qualityNote         String?
+  status              SuggestionStatus @default(UNDER_STUDY)
+  reviewedBy          String?
+  reviewedByName      String?
+  reviewedAt          DateTime?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([createdBy])
+  @@map("suggestions")
   @@schema("quality")
 }

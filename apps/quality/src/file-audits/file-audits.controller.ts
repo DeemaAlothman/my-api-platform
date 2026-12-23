@@ -3,7 +3,7 @@ import { AuditDepartment } from '@prisma/client';
 import { JwtAuthGuard, User } from '@shared/auth';
 import { Permission, PERMISSIONS, PermissionsGuard } from '@shared';
 import { APPOINTMENT_TYPES } from './appointment-types';
-import { FileAuditsQueryDto, ReviewFileDto } from './file-audits.dto';
+import { FileAuditsQueryDto, ReviewFileDto, ReviewsQueryDto } from './file-audits.dto';
 import { FileAuditsService } from './file-audits.service';
 
 const Q = PERMISSIONS.QUALITY;
@@ -23,6 +23,13 @@ export class FileAuditsController {
   @Permission(Q.FILE_AUDITS_READ)
   appointmentTypes() {
     return Object.entries(APPOINTMENT_TYPES).map(([code, nameAr]) => ({ code, nameAr }));
+  }
+
+  // تبويب المراجعات: سطر لكل مريض بعدد مواعيد «مراجعة» وآخرها
+  @Get('reviews')
+  @Permission(Q.FILE_AUDITS_READ)
+  reviews(@Query() q: ReviewsQueryDto) {
+    return this.service.reviews(q);
   }
 
   @Get()

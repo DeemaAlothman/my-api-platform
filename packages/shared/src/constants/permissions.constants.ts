@@ -472,6 +472,9 @@ export const PERMISSIONS = {
     COMPLAINTS_MANAGE:   'quality.complaints.manage',   // خدمة العملاء: رؤية الكل، تواصل، تحويل، إغلاق بعد التبرير
     COMPLAINTS_REVIEW:   'quality.complaints.review',   // الجودة: رؤية المحوّلة وكتابة ملاحظات
     COMPLAINTS_CLOSE:    'quality.complaints.close',    // إغلاق شكوى فيها استدعاء — للشخص المخوّل
+    SUGGESTIONS_CREATE:  'quality.suggestions.create',  // تقديم مقترح ورؤية ما قدّمه
+    SUGGESTIONS_READ:    'quality.suggestions.read',    // عرض كل المقترحات
+    SUGGESTIONS_MANAGE:  'quality.suggestions.manage',  // ملاحظة الجودة وتغيير حالة المقترح
   },
   WHATSAPP: {
     MANAGE: 'whatsapp.manage', // عرض حالة الاتصال/QR وتسجيل الخروج — super_admin فقط حالياً

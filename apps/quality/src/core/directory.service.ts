@@ -43,6 +43,14 @@ export class DirectoryService {
     return unique.map((id) => byId.get(id)!);
   }
 
+  async employeeOfUser(userId: string): Promise<EmployeeRef | null> {
+    const rows = await this.prisma.$queryRaw<EmployeeRef[]>`
+      SELECT id, trim(regexp_replace("firstNameAr" || ' ' || "lastNameAr", '\\s+', ' ', 'g')) AS name
+      FROM users.employees WHERE "userId" = ${userId} AND "deletedAt" IS NULL LIMIT 1
+    `;
+    return rows[0] ?? null;
+  }
+
   async nameOfUser(user: { userId: string; username?: string }): Promise<string | null> {
     const rows = await this.prisma.$queryRaw<Array<{ name: string }>>`
       SELECT trim(regexp_replace("firstNameAr" || ' ' || "lastNameAr", '\\s+', ' ', 'g')) AS name

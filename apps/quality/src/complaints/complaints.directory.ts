@@ -49,10 +49,10 @@ export class ComplaintsDirectory {
     return row;
   }
 
-  /** القسم و/أو الشخص المعني. بلا قسم مُرسَل يُؤخذ قسم الشخص نفسه. */
+  /** القسم و/أو الشخص المعني. بلا قسم مُرسَل يُؤخذ قسم الشخص نفسه، وبلا الاثنين جهة فارغة. */
   async resolveTarget(departmentId?: string, employeeId?: string): Promise<Target> {
     if (!departmentId && !employeeId) {
-      throw new BadRequestException({ code: 'TARGET_REQUIRED', message: 'حدّد القسم المعني أو الشخص المعني' });
+      return { departmentId: null, departmentName: null, employeeId: null, employeeName: null };
     }
     let employee: { id: string; name: string; departmentId: string | null } | undefined;
     if (employeeId) {

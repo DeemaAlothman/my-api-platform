@@ -3,10 +3,11 @@ import { IsDateString, IsEnum, IsIn, IsOptional, IsString, IsUUID, Matches, MaxL
 import { PageQueryDto, TrimToUndefined } from '../core/dto';
 
 export class CreateComplaintDto {
-  @TrimToUndefined() @IsString() @MinLength(2) @MaxLength(300) source: string;
+  // الإجباري المريض فقط (مسجّل، أو اسم وهاتف)، والباقي اختياري
+  @TrimToUndefined() @IsOptional() @IsString() @MinLength(2) @MaxLength(300) source?: string;
   // YYYY-MM-DD، وبدونه يُعتمد اليوم
   @TrimToUndefined() @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) @IsDateString({ strict: true }) complaintDate?: string;
-  @TrimToUndefined() @IsString() @MinLength(2) @MaxLength(5000) description: string;
+  @TrimToUndefined() @IsOptional() @IsString() @MinLength(2) @MaxLength(5000) description?: string;
 
   // مريض مسجَّل، أو اسم وهاتف مكتوبان
   @TrimToUndefined() @IsOptional() @IsUUID() patientId?: string;

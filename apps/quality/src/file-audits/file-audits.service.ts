@@ -7,7 +7,7 @@ import { lockUser, oneMinuteAgo } from '../core/tx.util';
 import { ObservationsService } from '../observations/observations.service';
 import { APPOINTMENT_TYPES } from './appointment-types';
 import { CaseLink, resolveCases } from './case-links';
-import { FileAuditsQueryDto, ReviewFileDto } from './file-audits.dto';
+import { FileAuditsQueryDto, ReviewFileDto, ReviewsQueryDto } from './file-audits.dto';
 
 const DEPARTMENT_NAMES: Record<AuditDepartment, string> = {
   PROSTHETICS: 'الأطراف الصناعية',
@@ -65,11 +65,9 @@ export class FileAuditsService {
   async list(q: FileAuditsQueryDto) {
     const range = dateRange(q.from, q.to);
     const term = q.search && `%${q.search.replace(/\s+/g, ' ')}%`;
-    // ما راجعته الجودة يبقى ظاهراً ولو تغيّرت حالة الموعد، فلا يختفي أثر المراجعة
-    const filters: Prisma.Sql[] = [Prisma.sql`(x."auditId" IS NOT NULL OR (
-      x."appointmentAt" >= ${AUDIT_FROM} AND x."appointmentAt" <= ${new Date()}
-      AND x."appointmentStatus" <> ALL(${NOT_ATTENDED}::text[])))`];
+    const filters: Prisma.Sql[] = [this.visible()];
     if (q.department) filters.push(Prisma.sql`x.department = ${q.department}`);
+    if (q.excludeReviews) filters.push(Prisma.sql`x."appointmentType" <> 'REVIEW'`);
     if (q.appointmentType) filters.push(Prisma.sql`x."appointmentType" = ${q.appointmentType}`);
     if (range?.gte) filters.push(Prisma.sql`x."appointmentAt" >= ${range.gte}`);
     if (range?.lt) filters.push(Prisma.sql`x."appointmentAt" < ${range.lt}`);
@@ -86,6 +84,44 @@ export class FileAuditsService {
     ]);
     const links = await resolveCases(this.prisma, rows);
     return paged(rows.map((r) => this.present(r, links.get(r.fileId)!)), totals[0].total, q);
+  }
+
+  /** مواعيد «مراجعة» مجمّعة لكل مريض وقسم، بنفس شرط الظهور في السجل الرئيسي. */
+  async reviews(q: ReviewsQueryDto) {
+    const range = dateRange(q.from, q.to);
+    const term = q.search && `%${q.search.replace(/\s+/g, ' ')}%`;
+    const filters: Prisma.Sql[] = [this.visible(), Prisma.sql`x."appointmentType" = 'REVIEW'`];
+    if (q.department) filters.push(Prisma.sql`x.department = ${q.department}`);
+    if (range?.gte) filters.push(Prisma.sql`x."appointmentAt" >= ${range.gte}`);
+    if (range?.lt) filters.push(Prisma.sql`x."appointmentAt" < ${range.lt}`);
+    if (term) filters.push(Prisma.sql`(x."fileNumber" ILIKE ${term} OR x."patientName" ILIKE ${term})`);
+    const grouped = Prisma.sql`
+      SELECT max(x."patientId"::text) AS "patientId",
+             (array_agg(x."patientName" ORDER BY x."appointmentAt" DESC))[1] AS "patientName",
+             (array_agg(x."fileNumber" ORDER BY x."appointmentAt" DESC))[1] AS "fileNumber",
+             x.department,
+             count(*)::int AS "reviewCount",
+             max(x."appointmentAt") AS "lastReviewAt",
+             (array_agg(x."fileId" ORDER BY x."appointmentAt" DESC))[1] AS "lastFileId"
+      FROM (${this.appointmentFiles()}) x
+      WHERE ${Prisma.join(filters, ' AND ')}
+      GROUP BY COALESCE(x."patientId"::text, 'name:' || x."patientName"), x.department
+      ${q.minReviews ? Prisma.sql`HAVING count(*) >= ${q.minReviews}` : Prisma.empty}`;
+    const [rows, totals] = await Promise.all([
+      this.prisma.$queryRaw<Array<{ department: AuditDepartment } & Record<string, any>>>`
+        SELECT * FROM (${grouped}) g ORDER BY g."lastReviewAt" DESC, g."lastFileId"
+        LIMIT ${q.limit} OFFSET ${(q.page - 1) * q.limit}`,
+      this.prisma.$queryRaw<Array<{ total: number }>>`SELECT count(*)::int AS total FROM (${grouped}) g`,
+    ]);
+    const items = rows.map((r) => ({ ...r, departmentName: DEPARTMENT_NAMES[r.department] }));
+    return paged(items, totals[0].total, q);
+  }
+
+  // ما راجعته الجودة يبقى ظاهراً ولو تغيّرت حالة الموعد، فلا يختفي أثر المراجعة
+  private visible() {
+    return Prisma.sql`(x."auditId" IS NOT NULL OR (
+      x."appointmentAt" >= ${AUDIT_FROM} AND x."appointmentAt" <= ${new Date()}
+      AND x."appointmentStatus" <> ALL(${NOT_ATTENDED}::text[])))`;
   }
 
   async review(fileId: string, dto: ReviewFileDto, user: any) {

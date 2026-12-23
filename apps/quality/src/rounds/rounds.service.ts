@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { unlink } from 'fs/promises';
-import { dateRange, paged } from '../core/dto';
+import { dateRange, paged, PageQueryDto } from '../core/dto';
 import { DirectoryService } from '../core/directory.service';
 import { PrismaService } from '../core/prisma.service';
 import { lockUser, nextNumber, oneMinuteAgo } from '../core/tx.util';
@@ -10,6 +10,7 @@ import { matchAnswers } from './checklist.util';
 import { mimeOf } from './round-files.config';
 import { ChecklistQueryDto, CreateRoundDto, RoundsQueryDto } from './rounds.dto';
 
+const ROUND_TYPE_NAMES: Record<string, string> = { MORNING: 'صباحية', EVENING: 'مسائية', SPECIALIZED: 'تخصصية' };
 const SECTION = { select: { code: true, nameAr: true } };
 const ATTACHMENT = { select: { id: true, fileName: true, mimeType: true, size: true, createdAt: true } };
 
@@ -139,6 +140,34 @@ export class RoundsService {
         needsImprovement: answers.filter((a) => a.answer === 'NEEDS_IMPROVEMENT').length,
       },
     }));
+    return paged(items, total, q);
+  }
+
+  /** الموظفون المختارون ببنود الأشخاص: سطر لكل (جولة، بند، موظف)، الأحدث أولاً. */
+  async nonCompliant(q: PageQueryDto) {
+    const range = dateRange(q.from, q.to);
+    const search = q.search ? `%${q.search.replace(/\s+/g, ' ').replace(/[\\%_]/g, (c) => '\\' + c)}%` : null;
+    const where = Prisma.sql`
+      WHERE ra.employees IS NOT NULL AND jsonb_typeof(ra.employees) = 'array'
+        ${range?.gte ? Prisma.sql`AND r."createdAt" >= ${range.gte}` : Prisma.empty}
+        ${range?.lt ? Prisma.sql`AND r."createdAt" < ${range.lt}` : Prisma.empty}
+        ${search ? Prisma.sql`AND regexp_replace(e->>'name', '\\s+', ' ', 'g') ILIKE ${search}` : Prisma.empty}`;
+    const from = Prisma.sql`
+      FROM quality.round_answers ra
+      JOIN quality.rounds r ON r.id = ra."roundId"
+      LEFT JOIN quality.sections s ON s.code = r."sectionCode"
+      CROSS JOIN LATERAL jsonb_array_elements(ra.employees) e`;
+    const [rows, [{ total }]] = await Promise.all([
+      this.prisma.$queryRaw<any[]>`
+        SELECT e->>'id' AS "employeeId", e->>'name' AS "employeeName",
+               ra."itemCode", ra."itemText", r.id AS "roundId", r.number AS "roundNumber",
+               r.type::text AS "roundType", r."sectionCode", s."nameAr" AS "sectionName", r."createdAt" AS "roundDate"
+        ${from} ${where}
+        ORDER BY r."createdAt" DESC, ra.position, e->>'name'
+        LIMIT ${q.limit} OFFSET ${(q.page - 1) * q.limit}`,
+      this.prisma.$queryRaw<Array<{ total: number }>>`SELECT count(*)::int AS total ${from} ${where}`,
+    ]);
+    const items = rows.map((r) => ({ ...r, roundTypeName: ROUND_TYPE_NAMES[r.roundType] ?? r.roundType }));
     return paged(items, total, q);
   }
 

@@ -29,7 +29,7 @@ interface Step {
 }
 
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Damascus' }).format(new Date());
-const targetLabel = (t: Target) => [t.departmentName, t.employeeName].filter(Boolean).join(' — ');
+const targetLabel = (t: Target) => [t.departmentName, t.employeeName].filter(Boolean).join(' — ') || undefined;
 
 @Injectable()
 export class ComplaintsService {
@@ -85,7 +85,7 @@ export class ComplaintsService {
     const created = await this.prisma.$transaction(async (tx) => {
       await lockUser(tx, user.userId);
       const duplicate = await tx.complaint.findFirst({
-        where: { createdBy: user.userId, description: dto.description, patientName, createdAt: { gte: oneMinuteAgo() } },
+        where: { createdBy: user.userId, description: dto.description ?? null, patientName, createdAt: { gte: oneMinuteAgo() } },
       });
       if (duplicate) {
         throw new ConflictException({
@@ -97,8 +97,8 @@ export class ComplaintsService {
         data: {
           number: await nextNumber(tx, 'CM'),
           complaintDate: new Date(`${complaintDate}T00:00:00Z`),
-          source: dto.source,
-          description: dto.description,
+          source: dto.source ?? null,
+          description: dto.description ?? null,
           patientId: dto.patientId ?? null,
           patientNumber: patient?.patientNumber ?? null,
           patientName,
@@ -132,6 +132,10 @@ export class ComplaintsService {
     const target: Target = dto.departmentId || dto.employeeId
       ? await this.people.resolveTarget(dto.departmentId, dto.employeeId)
       : { departmentId, departmentName, employeeId, employeeName };
+    // الشكوى قد تُسجَّل بلا جهة، لكن التحويل يحتاج جهة
+    if (!target.departmentId && !target.employeeId) {
+      throw new BadRequestException({ code: 'TARGET_REQUIRED', message: 'حدّد القسم المعني أو الشخص المعني قبل التحويل' });
+    }
     const responders = await this.respondersOf(target);
     const result = await this.move(id, user, {
       from: ['NEW', 'REFERRED'], kind: 'REFERRED', note: dto.note, target: targetLabel(target),
@@ -139,7 +143,7 @@ export class ComplaintsService {
     });
     await this.people.notify(
       { userIds: responders, permissions: [P.COMPLAINTS_REVIEW] }, row, 'شكوى مريض محوّلة',
-      `الشكوى ${row.number} من ${row.patientName} حُوّلت إلى ${targetLabel(target)}`, user.userId,
+      `الشكوى ${row.number} من ${row.patientName} حُوّلت إلى ${targetLabel(target) ?? ''}`, user.userId,
     );
     return result;
   }
@@ -185,7 +189,7 @@ export class ComplaintsService {
       summons ? 'شكوى مريض: مطلوب موعد' : 'شكوى مريض: وصل التبرير',
       summons
         ? `الشكوى ${row.number}: مطلوب تحديد موعد لاستدعاء ${row.patientName}`
-        : `الشكوى ${row.number}: وصل التبرير من ${targetLabel(row)}`,
+        : `الشكوى ${row.number}: وصل التبرير من ${targetLabel(row) ?? 'الجهة المعنية'}`,
       user.userId,
     );
     return result;
