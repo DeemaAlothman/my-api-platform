@@ -15,10 +15,12 @@ import { ComplaintsDirectory } from './complaints/complaints.directory';
 import { ComplaintsService } from './complaints/complaints.service';
 import { SuggestionsController } from './suggestions/suggestions.controller';
 import { SuggestionsService } from './suggestions/suggestions.service';
+import { DashboardController } from './dashboard/dashboard.controller';
+import { DashboardService } from './dashboard/dashboard.service';
 
 @Module({
   imports: [CoreModule],
-  controllers: [HealthController, LookupsController, RoundsController, ObservationsController, FileAuditsController, ComplaintsController, SuggestionsController],
+  controllers: [HealthController, LookupsController, RoundsController, ObservationsController, FileAuditsController, ComplaintsController, SuggestionsController, DashboardController],
   providers: [
     RoundsService,
     ObservationsService,
@@ -26,6 +28,7 @@ import { SuggestionsService } from './suggestions/suggestions.service';
     ComplaintsService,
     ComplaintsDirectory,
     SuggestionsService,
+    DashboardService,
     { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
   ],
 })

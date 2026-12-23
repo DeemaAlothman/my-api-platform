@@ -117,6 +117,34 @@ export class FileAuditsService {
     return paged(items, totals[0].total, q);
   }
 
+  /**
+   * أرقام لوحة المؤشرات، بنفس شرط الظهور في السجل. ضمن المدة على تاريخ الموعد،
+   * وما لم يُدقَّق بعد يُعدّ بلا تاريخ (الوضع الحالي).
+   */
+  async dashboardStats(start: Date, end: Date, department?: string) {
+    const dept = department ? Prisma.sql`AND x.department = ${department}` : Prisma.empty;
+    const files = Prisma.sql`(${this.appointmentFiles()}) x`;
+    const inRange = Prisma.sql`x."appointmentAt" >= ${start} AND x."appointmentAt" < ${end}`;
+    const [audited, pending, reviews, reviewPatients] = await Promise.all([
+      this.prisma.$queryRaw<Array<{ department: AuditDepartment; status: string | null; n: number }>>`
+        SELECT x.department, x.status, count(*)::int AS n FROM ${files}
+        WHERE ${this.visible()} AND x."appointmentType" <> 'REVIEW' AND ${inRange} ${dept}
+        GROUP BY 1, 2`,
+      this.prisma.$queryRaw<Array<{ department: AuditDepartment; n: number }>>`
+        SELECT x.department, count(*)::int AS n FROM ${files}
+        WHERE ${this.visible()} AND x."appointmentType" <> 'REVIEW' AND x."auditId" IS NULL ${dept}
+        GROUP BY 1`,
+      this.prisma.$queryRaw<Array<{ department: AuditDepartment; n: number }>>`
+        SELECT x.department, count(*)::int AS n FROM ${files}
+        WHERE ${this.visible()} AND x."appointmentType" = 'REVIEW' AND ${inRange} ${dept}
+        GROUP BY 1`,
+      this.prisma.$queryRaw<Array<{ n: number }>>`
+        SELECT count(DISTINCT COALESCE(x."patientId"::text, 'name:' || x."patientName"))::int AS n FROM ${files}
+        WHERE ${this.visible()} AND x."appointmentType" = 'REVIEW' AND ${inRange} ${dept}`,
+    ]);
+    return { audited, pending, reviews, reviewPatients: reviewPatients[0]?.n ?? 0, names: DEPARTMENT_NAMES };
+  }
+
   // ما راجعته الجودة يبقى ظاهراً ولو تغيّرت حالة الموعد، فلا يختفي أثر المراجعة
   private visible() {
     return Prisma.sql`(x."auditId" IS NOT NULL OR (

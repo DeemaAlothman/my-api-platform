@@ -476,6 +476,7 @@ export const PERMISSIONS = {
     SUGGESTIONS_CREATE:  'quality.suggestions.create',  // تقديم مقترح ورؤية ما قدّمه
     SUGGESTIONS_READ:    'quality.suggestions.read',    // عرض كل المقترحات
     SUGGESTIONS_MANAGE:  'quality.suggestions.manage',  // ملاحظة الجودة وتغيير حالة المقترح
+    DASHBOARD_READ:      'quality.dashboard.read',      // فتح لوحة مؤشرات الجودة (كل جزء بصلاحية قراءته)
   },
   WHATSAPP: {
     MANAGE: 'whatsapp.manage', // عرض حالة الاتصال/QR وتسجيل الخروج — super_admin فقط حالياً
