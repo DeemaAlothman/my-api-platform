@@ -915,21 +915,23 @@ export class PayrollService {
         const shortfallMinutes = justifiedFlexDay
           ? 0
           : Math.max(0, requiredMinutes - workedForMinimum);
-        // ما سجّله محرّك الحضور يُحسب مرة واحدة: اليوم تساوي صفراً في الوردية
-        // المرنة، ولو صارت تُسجَّل لاحقاً فلن يتضاعف الرقم
+        // النقص المحسوب هنا هو المرجع، لا ما سجّله محرّك الحضور: السجل يُحسَب لحظة بصمة
+        // الخروج، فإن اعتُمدت إجازة ساعية بعدها بقي فيه نقصٌ لا يطرح الإجازة (130 بدل 10).
+        // وهذا الرقم نفسه هو ما يُحسَم عبر الرصيد المشترك أعلاه، فالعرض يطابق الحسم.
+        // يُستبدل ما أضافه السطر العام من السجل بالمحسوب، فلا يتضاعف ولا يبقى القديم.
         const alreadyCounted = r.earlyLeaveMinutes || 0;
-        const additionalMinutes = Math.max(0, shortfallMinutes - alreadyCounted);
-        if (additionalMinutes > 0) {
-          if (alreadyCounted === 0) earlyLeaveDays++;
-          totalEarlyLeaveMinutes += additionalMinutes;
+        if (alreadyCounted > 0) {
+          earlyLeaveDays--;
+          totalEarlyLeaveMinutes -= alreadyCounted;
+        }
+        if (shortfallMinutes > 0) {
+          earlyLeaveDays++;
+          totalEarlyLeaveMinutes += shortfallMinutes;
         }
 
         // الإجمالي المصحَّح يُبنى في كتلة الوردية الثابتة من أيامها وحدها، ثم يحلّ
-        // محلّ الإجمالي الخام عند الحفظ والعرض والحسم. فيُضاف إليه نقصُ هذا اليوم
-        // كاملاً — سواء جاء محسوباً الآن أو مسجَّلاً في السجل من قبل — وإلا مُحي.
-        //
-        // يؤخذ الأكبر لا المجموع: الاثنان قياسان لنقصٍ واحد، لا نقصان مستقلان.
-        const dayShortfall = Math.max(shortfallMinutes, alreadyCounted);
+        // محلّ الإجمالي الخام عند الحفظ والعرض. فيُضاف إليه نقصُ هذا اليوم المحسوب.
+        const dayShortfall = shortfallMinutes;
         if (dayShortfall > 0 && payrollCorrections.correctedTotalEarlyLeaveMinutes !== undefined) {
           payrollCorrections.correctedTotalEarlyLeaveMinutes += dayShortfall;
         }

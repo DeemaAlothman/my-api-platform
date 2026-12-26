@@ -1814,6 +1814,23 @@ export class LeaveRequestsService {
            "leaveEndTime"                      = EXCLUDED."leaveEndTime",
            "hourlyLeaveMinutes"                = EXCLUDED."hourlyLeaveMinutes",
            "earlyLeavePendingDeductionMinutes" = 0,
+           -- وردية مرنة وبصمتا دخول وخروج موجودتان: النقص حُسب لحظة بصمة الخروج قبل اعتماد
+           -- هذه الإجازة، فيُعاد حسابه بطرحها (نفس معادلة zkteco). غير ذلك يبقى كما هو.
+           "earlyLeaveMinutes" = COALESCE((
+             SELECT GREATEST(0, ws."minimumWorkMinutes" - EXCLUDED."hourlyLeaveMinutes" - w.worked)
+             FROM attendance.employee_schedules es
+             JOIN attendance.work_schedules ws ON ws.id = es."scheduleId"
+             CROSS JOIN LATERAL (SELECT CASE WHEN ws."requiresContinuousWork"
+                 THEN attendance_records."longestContinuousWorkMinutes"
+                 ELSE attendance_records."netWorkedMinutes" END AS worked) w
+             WHERE es."employeeId" = attendance_records."employeeId"
+               AND es."isActive" = true
+               AND attendance_records.date BETWEEN es."effectiveFrom"::date AND COALESCE(es."effectiveTo"::date, '9999-12-31'::date)
+               AND ws."shiftType" = 'FLEXIBLE' AND ws."minimumWorkMinutes" IS NOT NULL
+               AND attendance_records."clockInTime" IS NOT NULL AND attendance_records."clockOutTime" IS NOT NULL
+               AND w.worked IS NOT NULL
+             ORDER BY es."effectiveFrom" DESC LIMIT 1
+           ), attendance_records."earlyLeaveMinutes"),
            "updatedAt"                         = NOW()`,
         request.employeeId, dateStr, hourlyLeaveMinutes, leaveStartTs, leaveEndTs,
       );
