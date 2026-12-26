@@ -227,7 +227,7 @@ export class PayrollService {
     const leavesWithType = await this.prisma.$queryRawUnsafe(`
       SELECT lr."startDate", lr."endDate", lr."totalDays",
              lr."isHourlyLeave", lr."durationHours", lr."deductionInfo",
-             lr."startTime", lr."endTime",
+             lr."startTime", lr."endTime", lr."isHalfDay",
              lt.code as "typeCode", lt."isPaid", lt."nameAr" as "typeName",
              lt."maxHoursPerMonth",
              COALESCE(lr.source, 'EMPLOYEE_REQUEST') as source
@@ -241,13 +241,15 @@ export class PayrollService {
       startDate: Date; endDate: Date; totalDays: number;
       isHourlyLeave: boolean; durationHours: number | null;
       deductionInfo: { overLimitHours?: number } | null;
-      startTime: string | null; endTime: string | null;
+      startTime: string | null; endTime: string | null; isHalfDay: boolean | null;
       typeCode: string; isPaid: boolean; typeName: string;
       maxHoursPerMonth: number | null; source: string;
     }>;
 
     // بناء مجموعة أيام الإجازات (للاستثناء من الغياب) + تصنيف الإجازات
     const approvedLeaveDates = new Set<string>();
+    // أيام إجازة يوم كامل معتمدة (بلا نصف اليوم) — اليوم فيها مغطّى بالإجازة مهما كانت البصمة
+    const fullDayLeaveDates = new Set<string>();
     let paidLeaveDays = 0;
     let unpaidLeaveDays = 0;
     let sickLeaveDays = 0;
@@ -314,8 +316,10 @@ export class PayrollService {
         const d = new Date(leave.startDate);
         const end = new Date(leave.endDate);
         while (d <= end) {
-          if (d >= startDate && d <= endDate)
+          if (d >= startDate && d <= endDate) {
             approvedLeaveDates.add(d.toISOString().split('T')[0]);
+            if (!leave.isHalfDay) fullDayLeaveDates.add(d.toISOString().split('T')[0]);
+          }
           d.setDate(d.getDate() + 1);
         }
       }
@@ -833,6 +837,10 @@ export class PayrollService {
       if (['WEEKEND', 'HOLIDAY', 'ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK'].includes(r.status)) continue;
 
       if ((r as any).clockInTime && !(r as any).clockOutTime) {
+        // بصمة دخول ثم إجازة يوم كامل معتمدة لنفس اليوم (موظف بصم ثم خرج لعزاء مثلاً):
+        // اليوم مغطّى بالإجازة ومحسوب ضمن أيامها، فلا يُعدّ غياباً — كان يُحسَب غياباً
+        // غير مبرَّر فوق الإجازة المدفوعة نفسها.
+        if (fullDayLeaveDates.has(r.date.toISOString().split('T')[0])) continue;
         const daysSince = Math.floor((Date.now() - new Date(r.date).getTime()) / 86400000);
         if (daysSince < 2) continue;
         if (!singlePunchJustifiedIds.has(r.id)) {
