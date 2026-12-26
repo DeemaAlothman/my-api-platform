@@ -4,6 +4,7 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 import { PayrollService } from './payroll.service';
+import { LatenessCalculatorService } from './lateness-calculator.service';
 import { GeneratePayrollDto } from './dto/generate-payroll.dto';
 import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard } from '@shared';
@@ -12,7 +13,10 @@ import { Permission } from '@shared';
 @Controller('payroll')
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 export class PayrollController {
-  constructor(private readonly service: PayrollService) {}
+  constructor(
+    private readonly service: PayrollService,
+    private readonly lateness: LatenessCalculatorService,
+  ) {}
 
   /**
    * POST /payroll/generate
@@ -48,6 +52,20 @@ export class PayrollController {
    * GET /payroll/export-xlsx/:year/:month
    * تصدير كشوف الرواتب بصيغة Excel
    */
+  @Get('lateness-check')
+  @Permission('attendance.payroll.read')
+  latenessCheck(@Query('year') year: string, @Query('month') month: string) {
+    // قراءةٌ فقط: يقارن حاسبةَ التأخير اليومية بالكشوف المحفوظة — قبل أن تستعملها أيُّ شاشة
+    return this.lateness.checkAgainstPayroll(parseInt(year), parseInt(month));
+  }
+
+  @Get('lateness/:employeeId/:year/:month')
+  @Permission('attendance.payroll.read')
+  latenessMonth(@Param('employeeId') employeeId: string, @Param('year') year: string, @Param('month') month: string) {
+    // قراءةٌ فقط: توزيعُ التأخير والخصم يوماً بيوم بحسبة الكشف
+    return this.lateness.computeMonth(employeeId, parseInt(year), parseInt(month));
+  }
+
   @Get('export-xlsx/:year/:month')
   @Permission('attendance.payroll.export-xlsx')
   async exportXlsx(
