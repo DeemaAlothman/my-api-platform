@@ -402,11 +402,11 @@ export class PayrollService {
         continue;
       }
       if (leave.typeCode === 'UNPAID_DAILY') {
-        totalUnpaidDailyDays += leave.totalDays;
+        totalUnpaidDailyDays += await this.unpaidLeaveDaysInPeriod(leave, startDate, endDate, workDaysArray);
         continue;
       }
       if (leave.typeCode === 'UNPAID' || !leave.isPaid) {
-        unpaidLeaveDays += leave.totalDays;
+        unpaidLeaveDays += await this.unpaidLeaveDaysInPeriod(leave, startDate, endDate, workDaysArray);
         continue;
       }
       if (leave.typeName === 'إجازة سنوية') continue; // السنوية لها عمود منفصل
@@ -1567,6 +1567,48 @@ export class PayrollService {
       } catch {}
     }
     return minutes;
+  }
+
+  /**
+   * أيامُ الإجازة غير المدفوعة الواقعةُ في فترة الكشف وحدها.
+   *
+   * كانت تُؤخذ `totalDays` الطلبِ كلِّه، والإجازاتُ تُجلَب بشرط التقاطع مع الشهر —
+   * فإجازةٌ من 25 كانون الأول إلى 5 كانون الثاني تُخصَم كاملةً في الشهرين.
+   * الطلبُ الواقعُ كلُّه في الفترة يبقى على `totalDays` كما كان (ومنه نصفُ اليوم)،
+   * والممتدُّ خارجها يُعَدُّ منه ما في الفترة من أيام الدوام غيرِ العطل الرسمية —
+   * بقاعدة `calculateLeaveDays` نفسها في خدمة الإجازات.
+   */
+  private async unpaidLeaveDaysInPeriod(
+    leave: { startDate: Date; endDate: Date; totalDays: number },
+    periodStart: Date, periodEnd: Date, workDaysArray: number[],
+  ): Promise<number> {
+    const ls = new Date(leave.startDate);
+    const le = new Date(leave.endDate);
+    if (ls >= periodStart && le <= periodEnd) return Number(leave.totalDays) || 0;
+    const s = ls < periodStart ? periodStart : ls;
+    const e = le > periodEnd ? periodEnd : le;
+    if (s > e) return 0;
+    const sKey = s.toISOString().split('T')[0];
+    const eKey = e.toISOString().split('T')[0];
+    const hol = (await this.prisma.$queryRawUnsafe(
+      `SELECT date::date AS d, COALESCE("endDate", date)::date AS e
+       FROM leaves.holidays WHERE date::date <= $2::date AND COALESCE("endDate", date)::date >= $1::date`,
+      sKey, eKey,
+    )) as Array<{ d: Date; e: Date }>;
+    const holidaySet = new Set<string>();
+    for (const h of hol) {
+      const d = new Date(h.d);
+      while (d <= new Date(h.e)) { holidaySet.add(d.toISOString().split('T')[0]); d.setUTCDate(d.getUTCDate() + 1); }
+    }
+    let n = 0;
+    const d = new Date(`${sKey}T00:00:00.000Z`);
+    const end = new Date(`${eKey}T00:00:00.000Z`);
+    while (d <= end) {
+      const k = d.toISOString().split('T')[0];
+      if (workDaysArray.includes(d.getUTCDay()) && !holidaySet.has(k)) n++;
+      d.setUTCDate(d.getUTCDate() + 1);
+    }
+    return n;
   }
 
   private countWorkingDaysInRange(from: Date, to: Date, workDaysArray: number[]): number {
