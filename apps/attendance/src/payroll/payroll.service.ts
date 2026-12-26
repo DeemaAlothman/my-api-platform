@@ -867,6 +867,9 @@ export class PayrollService {
         // اليوم مغطّى بالإجازة ومحسوب ضمن أيامها، فلا يُعدّ غياباً — كان يُحسَب غياباً
         // غير مبرَّر فوق الإجازة المدفوعة نفسها.
         if (fullDayLeaveDates.has(r.date.toISOString().split('T')[0])) continue;
+        // يومُ عطلةٍ في وردية الموظف (جاء الجمعةَ وبصم دخولاً فقط): لا يُعدّ غياباً —
+        // اليومُ بلا سجلٍّ يُفحَص على workDaysArray في حلقة الأيام الناقصة، وهذا مثله.
+        if (!workDaysArray.includes(r.date.getUTCDay())) continue;
         const daysSince = Math.floor((Date.now() - new Date(r.date).getTime()) / 86400000);
         if (daysSince < 2) continue;
         if (!singlePunchJustifiedIds.has(r.id)) {
