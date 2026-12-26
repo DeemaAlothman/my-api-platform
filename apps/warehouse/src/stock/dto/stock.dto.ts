@@ -13,6 +13,9 @@ export class AdjustStockDto {
   @IsEnum(StockDirection) direction: StockDirection;
   @Type(() => Number) @IsNumber() @Min(0.001) quantity: number;
   @IsOptional() @IsString() notes?: string;
+  // تكلفةُ الوحدة بعملة الأساس — للإدخال (IN) وحده، كرصيدٍ افتتاحيٍّ من جرد.
+  // بدونها لا يُمَسّ شيءٌ من التكاليف، كما كان.
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) unitCost?: number;
 }
 
 export class SetMinStockDto {

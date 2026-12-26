@@ -29,7 +29,26 @@ export class StockService {
     return this.prisma.$transaction(async (tx) => {
       let rows: Array<{ onHandQty: string }>;
 
-      if (dto.direction === StockDirection.IN) {
+      if (dto.direction === StockDirection.IN && dto.unitCost !== undefined && dto.unitCost !== null) {
+        // إدخالٌ بتكلفة (رصيدٌ افتتاحيٌّ من جرد): متوسطٌ مرجّحٌ مع الموجود كترحيل الشراء،
+        // وآخرُ تكلفةٍ وأعلاها. الكميةُ القديمةُ بلا تكلفةٍ لا تَدخل المتوسط.
+        rows = await tx.$queryRawUnsafe<Array<{ onHandQty: string }>>(
+          `INSERT INTO warehouse.stock_balances
+             ("warehouseId", "itemId", "onHandQty", "reservedQty", "avgUnitCost", "lastUnitCost", "highestUnitCost", "updatedAt")
+           VALUES ($1, $2, $3, 0, $4, $4, $4, NOW())
+           ON CONFLICT ("warehouseId", "itemId") DO UPDATE
+           SET "onHandQty" = stock_balances."onHandQty" + $3,
+               "avgUnitCost" = CASE
+                 WHEN stock_balances."avgUnitCost" IS NULL OR stock_balances."onHandQty" <= 0 THEN $4
+                 ELSE (stock_balances."onHandQty" * stock_balances."avgUnitCost" + $3 * $4) / (stock_balances."onHandQty" + $3)
+               END,
+               "lastUnitCost" = $4,
+               "highestUnitCost" = GREATEST(COALESCE(stock_balances."highestUnitCost", $4), $4),
+               "updatedAt" = NOW()
+           RETURNING "onHandQty"`,
+          dto.warehouseId, dto.itemId, dto.quantity, dto.unitCost,
+        );
+      } else if (dto.direction === StockDirection.IN) {
         rows = await tx.$queryRawUnsafe<Array<{ onHandQty: string }>>(
           `INSERT INTO warehouse.stock_balances ("warehouseId", "itemId", "onHandQty", "reservedQty", "updatedAt")
            VALUES ($1, $2, $3, 0, NOW())
