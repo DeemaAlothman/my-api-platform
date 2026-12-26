@@ -1791,8 +1791,9 @@ export class LeaveRequestsService {
       const startTime: string = request.startTime ?? null;
       const endTime: string = request.endTime ?? null;
       const durationHours: number = request.durationHours ?? 0;
-      const leaveStartTs = startTime ? new Date(`${dateStr}T${startTime}:00`) : null;
-      const leaveEndTs = endTime ? new Date(`${dateStr}T${endTime}:00`) : null;
+      // وقت الإجازة مكتوب بتوقيتنا (+03:00) — بدون الإزاحة كان يُخزَّن متأخراً 3 ساعات على سيرفر UTC
+      const leaveStartTs = startTime ? new Date(`${dateStr}T${startTime}:00+03:00`) : null;
+      const leaveEndTs = endTime ? new Date(`${dateStr}T${endTime}:00+03:00`) : null;
       const hourlyLeaveMinutes = Math.floor(durationHours * 60);
 
       await this.prisma.$queryRawUnsafe(

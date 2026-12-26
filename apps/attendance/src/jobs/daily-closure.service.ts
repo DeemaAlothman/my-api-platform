@@ -936,8 +936,10 @@ export class DailyClosureService implements OnModuleInit {
     try {
       const status = leave.isHourlyLeave ? 'PARTIAL_LEAVE' : 'ON_LEAVE';
       const hourlyLeaveMinutes = leave.durationHours ? Math.floor(leave.durationHours * 60) : 0;
-      const leaveStartTs = leave.startTime ? new Date(`${dateStr}T${leave.startTime}:00`) : null;
-      const leaveEndTs = leave.endTime ? new Date(`${dateStr}T${leave.endTime}:00`) : null;
+      // وقت الإجازة مكتوب بتوقيتنا (+03:00). بدون الإزاحة كان السيرفر (UTC) يخزّنه متأخراً
+      // 3 ساعات، فتتقاطع إجازة 09:00–11:00 مع عمل 12:00–14:00 وتُطرح من صافي العمل.
+      const leaveStartTs = leave.startTime ? new Date(`${dateStr}T${leave.startTime}:00+03:00`) : null;
+      const leaveEndTs = leave.endTime ? new Date(`${dateStr}T${leave.endTime}:00+03:00`) : null;
 
       await this.prisma.$queryRawUnsafe(
         `INSERT INTO attendance.attendance_records
