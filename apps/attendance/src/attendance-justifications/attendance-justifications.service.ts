@@ -825,6 +825,34 @@ export class AttendanceJustificationsService {
       });
     }
 
+    // يومُ الغياب قبل 14 كانون الأول كان يأخذ تنبيهين (ABSENT + ANOMALY_NO_STAMP)
+    // فتبريرين — وقبولُ الاثنين «مع خصم من الرصيد» خصم يومين عن يومٍ واحد (جود خياطة 12-10).
+    // يُرفض الخصمُ الثاني من الرصيد قبل أي تعديل، والراتبُ يَحسب اليومَ مرّةً أصلاً.
+    if (
+      dto.decision === 'APPROVE_WITH_DEDUCTION' &&
+      (dto.deductFrom === 'ANNUAL_LEAVE' || dto.deductFrom === 'SICK_LEAVE') &&
+      ['ABSENT', 'ANOMALY_NO_STAMP'].includes((justification as any).alert?.alertType)
+    ) {
+      const already = (await this.prisma.$queryRawUnsafe(
+        `SELECT j.id, l.action, (l.metadata->>'deductedDays') AS days
+         FROM attendance.attendance_justifications j
+         JOIN attendance.attendance_alerts a ON a.id = j."alertId"
+         JOIN public.audit_logs l ON l.resource = 'attendance_justification' AND l."resourceId" = j.id
+                                 AND l.action IN ('ANNUAL_LEAVE_DEDUCTED', 'SICK_LEAVE_DEDUCTED')
+         WHERE j."employeeId" = $1 AND j.id <> $2
+           AND a.date = $3::date AND a."alertType" IN ('ABSENT', 'ANOMALY_NO_STAMP')
+         LIMIT 1`,
+        justification.employeeId, id, (justification as any).alert.date,
+      )) as Array<{ id: string; action: string; days: string }>;
+      if (already.length > 0) {
+        throw new BadRequestException({
+          code: 'DAY_ALREADY_DEDUCTED_FROM_BALANCE',
+          message: 'خُصم هذا اليوم من رصيد الإجازة عبر تبريرٍ آخر لنفس اليوم — اختر «موافقة» بلا خصم',
+          details: [{ otherJustificationId: already[0].id, action: already[0].action, deductedDays: Number(already[0].days) }],
+        });
+      }
+    }
+
     if (dto.decision === 'APPROVE') {
       // HR وافقت → حل التنبيه أولاً ثم تحديث التبرير
       await this.resolveAlert(justification.alertId, hrId, 'Justification approved by HR');
