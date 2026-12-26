@@ -2149,6 +2149,11 @@ export class PayrollService {
       leaveTypeRows.filter(r => r.isPaid).map(r => r.typeName),
     );
     if (annualFromJustification.size > 0) paidLeaveTypeNamesSet.add('إجازة سنوية');
+    // الأنواع غير المدفوعة المسمّاة (عمرة مثلاً) — لتوضيح خلية «إجازات بلا راتب»
+    const unpaidLeaveTypeNamesSet = new Set(
+      leaveTypeRows.filter(r => !r.isPaid).map(r => r.typeName)
+        .filter(n => n !== 'إجازة بدون راتب' && n !== 'إجازة نصف يوم / يوم غير مدفوعة'),
+    );
     const HIDE_FROM_INDIVIDUAL = ['إجازة وفاة'];
     const individualLeaveNames = leaveTypeNames.filter(n =>
       !HIDE_FROM_INDIVIDUAL.includes(n) && paidLeaveTypeNamesSet.has(n),
@@ -2216,6 +2221,17 @@ export class PayrollService {
         ? `${paidDaysTotal} (${paidTypeLabels.join('/')})`
         : paidDaysTotal;
 
+      // خلية إجازات بلا راتب: يُسمّى النوعُ بين قوسين كخلية «إجازات بأجر» (مثلاً «11 (إجازة عمرة)»)
+      // — للعرض وحده، والرقمُ نفسُه بلا تغيير. «بدون راتب» العامة لا تُسمّى (اسمُ العمود يكفي)،
+      // ونصفُ اليوم غيرُ المدفوع له عمودُه.
+      const unpaidDaysTotal = Number((p as any).unpaidLeaveDays ?? 0);
+      const unpaidTypeLabels = [...(empLeaveTypes?.entries() ?? [])]
+        .filter(([name, days]) => unpaidLeaveTypeNamesSet.has(name) && days > 0)
+        .map(([name]) => name);
+      const unpaidLeaveCell = unpaidDaysTotal > 0 && unpaidTypeLabels.length > 0
+        ? `${unpaidDaysTotal} (${unpaidTypeLabels.join('/')})`
+        : unpaidDaysTotal;
+
       return [
         `${emp?.firstNameAr ?? ''} ${emp?.lastNameAr ?? ''}`.trim() || '—',
         emp?.hireDate ? new Date(emp.hireDate).toISOString().split('T')[0] : '—',
@@ -2226,7 +2242,7 @@ export class PayrollService {
         Number((p as any).hourlyRate ?? 0),
         paidLeaveCell,
         ...leaveValuesWithSick,
-        Number((p as any).unpaidLeaveDays ?? 0),
+        unpaidLeaveCell,
         Number((p as any).unpaidLeaveAmount ?? 0),
         halfDayByEmployee.get(p.employeeId) ?? 0,
         // قيمة خصم أنصاف الأيام غير المدفوعة = عدد الأنصاف × نصف يوم × الأجر اليومي.
