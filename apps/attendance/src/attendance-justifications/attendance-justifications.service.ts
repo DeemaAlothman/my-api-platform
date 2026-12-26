@@ -152,11 +152,12 @@ export class AttendanceJustificationsService {
     if (records.length === 0) return [];
     const employeeIds = [...new Set(records.map((r: any) => r.employeeId))] as string[];
     // الثلاثةُ للصفحة كلِّها دفعةً واحدة، لا استعلاماً لكل سطر
-    const [employeeMap, warningCounts, detailMap] = await Promise.all([
+    const [employeeMap, warningCounts, detailMap, leaveDeductions] = await Promise.all([
       this.getEmployeeNames(employeeIds),
       // لا يُسأل عن الإنذارات أصلاً حين لا تُعرَض — فلا استعلامَ بلا قارئ
       hideWarningsCount ? Promise.resolve(new Map<string, number>()) : this.getActiveWarningCounts(employeeIds),
       this.getAttendanceDetails(records),
+      this.getLeaveDeductions(records.map((r: any) => r.id)),
     ]);
     return records.map((r: any) => {
       const row: any = {
@@ -164,12 +165,71 @@ export class AttendanceJustificationsService {
         statusLabelAr: this.getStatusLabelAr(r.status),
         employee: employeeMap.get(r.employeeId) || null,
         attendanceDetail: r.attendanceRecordId ? detailMap.get(r.attendanceRecordId) ?? null : null,
+        deduction: this.describeDeduction(r.status, leaveDeductions.get(r.id)),
       };
       // عددُ إنذاراته لا يُعرَض له: رقمٌ يراه عن نفسِه بلا سياقٍ ولا شرحٍ يُقلِق
       // ولا يُفيد، وقرارُ الإنذار ليس قرارَه. ويبقى لمن يُقرِّر.
       if (!hideWarningsCount) row.warningsCount = warningCounts.get(r.employeeId) ?? 0;
       return row;
     });
+  }
+
+  /**
+   * الخصمُ من رصيد الإجازة لا يَترك أثراً على التبرير نفسِه — أثرُه الوحيد سطرٌ
+   * في سجل التدقيق يُكتَب قبل الخصم (deductFromLeaveBalance). فيُقرأ من هناك.
+   */
+  private async getLeaveDeductions(
+    ids: string[],
+  ): Promise<Map<string, { type: 'ANNUAL' | 'SICK'; days: number; at: Date }>> {
+    if (ids.length === 0) return new Map();
+    const rows = (await this.prisma.$queryRawUnsafe(
+      `SELECT "resourceId" AS id, action,
+              COALESCE((metadata->>'deductedDays')::float, 0) AS days, "createdAt" AS at
+       FROM public.audit_logs
+       WHERE resource = 'attendance_justification'
+         AND action IN ('ANNUAL_LEAVE_DEDUCTED', 'SICK_LEAVE_DEDUCTED')
+         AND "resourceId" = ANY($1::text[])`,
+      ids,
+    ).catch((e) => { console.error('getLeaveDeductions failed', e); return []; })) as Array<any>;
+    const map = new Map<string, { type: 'ANNUAL' | 'SICK'; days: number; at: Date }>();
+    for (const r of rows) {
+      const prev = map.get(r.id);
+      map.set(r.id, {
+        type: r.action === 'SICK_LEAVE_DEDUCTED' ? 'SICK' : 'ANNUAL',
+        days: (prev?.days ?? 0) + Number(r.days),
+        at: r.at,
+      });
+    }
+    return map;
+  }
+
+  /**
+   * من أين يُخصَم: رصيدُ السنوية، أو المرضية، أو الراتب، أو لا خصم، أو لم يُبَتَّ بعد.
+   * مرآةٌ لقرار hrReview: الخصمُ من الرصيد بديلٌ عن خصم الراتب، والرفضُ والموافقةُ
+   * مع خصمٍ بلا رصيدٍ يَذهبان إلى الراتب.
+   */
+  private describeDeduction(
+    status: string,
+    leave?: { type: 'ANNUAL' | 'SICK'; days: number; at: Date },
+  ) {
+    if (leave) {
+      const annual = leave.type === 'ANNUAL';
+      return {
+        source: annual ? 'ANNUAL_LEAVE' : 'SICK_LEAVE',
+        sourceLabelAr: annual ? 'من رصيد الإجازة السنوية' : 'من رصيد الإجازة المرضية',
+        leaveDays: leave.days,
+        deductedAt: leave.at,
+      };
+    }
+    const bySalary = ['HR_APPROVED_WITH_DEDUCTION', 'HR_REJECTED', 'AUTO_REJECTED'];
+    const none = ['HR_APPROVED', 'MANAGER_APPROVED'];
+    if (bySalary.includes(status)) {
+      return { source: 'SALARY', sourceLabelAr: 'من الراتب', leaveDays: null, deductedAt: null };
+    }
+    if (none.includes(status)) {
+      return { source: 'NONE', sourceLabelAr: 'بلا خصم', leaveDays: null, deductedAt: null };
+    }
+    return { source: 'PENDING', sourceLabelAr: 'لم يُتَّخذ القرار بعد', leaveDays: null, deductedAt: null };
   }
 
   // ── Notification helpers ──────────────────────────────────────────

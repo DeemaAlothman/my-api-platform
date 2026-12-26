@@ -1991,7 +1991,32 @@ export class PayrollService {
         GROUP BY lr."employeeId", lt."nameAr", lt."isPaid"
       `, empIds, monthStart, monthEnd) as any[];
     }
-    const leaveTypeNames = [...new Set(leaveTypeRows.map(r => r.typeName))].sort();
+    // أيام خُصمت من الرصيد السنوي عبر قرار HR على تبرير («موافقة مع خصم من السنوية»):
+    // لا تُنشئ طلب إجازة، فلم تكن تظهر في عمود الإجازة السنوية. تُنسب لشهر يوم التنبيه.
+    const annualFromJustification = new Map<string, number>();
+    if (empIds.length > 0) {
+      const justDeductRows = await this.prisma.$queryRawUnsafe(`
+        SELECT j."employeeId", SUM((l.metadata->>'deductedDays')::float) AS days
+        FROM public.audit_logs l
+        JOIN attendance.attendance_justifications j ON j.id = l."resourceId"
+        JOIN attendance.attendance_alerts aa ON aa.id = j."alertId"
+        WHERE l.action = 'ANNUAL_LEAVE_DEDUCTED' AND l.resource = 'attendance_justification'
+          AND j."employeeId" = ANY($1::text[])
+          AND aa.date >= $2::date AND aa.date <= $3::date
+        GROUP BY j."employeeId"
+      `, empIds, monthStart, monthEnd).catch((err: any) => {
+        console.error(`[payroll export] annual-from-justification query failed: ${err?.message}`);
+        return [];
+      }) as Array<{ employeeId: string; days: number }>;
+      for (const row of justDeductRows) {
+        if (Number(row.days) > 0) annualFromJustification.set(row.employeeId, Number(row.days));
+      }
+    }
+
+    const leaveTypeNames = [...new Set([
+      ...leaveTypeRows.map(r => r.typeName),
+      ...(annualFromJustification.size > 0 ? ['إجازة سنوية'] : []),
+    ])].sort();
     const leaveTypeByEmployee = new Map<string, Map<string, number>>();
     for (const row of leaveTypeRows) {
       if (!leaveTypeByEmployee.has(row.employeeId)) leaveTypeByEmployee.set(row.employeeId, new Map());
@@ -2054,6 +2079,7 @@ export class PayrollService {
     const paidLeaveTypeNamesSet = new Set(
       leaveTypeRows.filter(r => r.isPaid).map(r => r.typeName),
     );
+    if (annualFromJustification.size > 0) paidLeaveTypeNamesSet.add('إجازة سنوية');
     const HIDE_FROM_INDIVIDUAL = ['إجازة وفاة'];
     const individualLeaveNames = leaveTypeNames.filter(n =>
       !HIDE_FROM_INDIVIDUAL.includes(n) && paidLeaveTypeNamesSet.has(n),
@@ -2100,7 +2126,10 @@ export class PayrollService {
       const leaveValuesWithSick: number[] = [];
       let sickLeaveValueInserted = false;
       for (const name of individualLeaveNames) {
-        leaveValuesWithSick.push(empLeaveTypes?.get(name) ?? 0);
+        leaveValuesWithSick.push(
+          (empLeaveTypes?.get(name) ?? 0)
+          + (name === 'إجازة سنوية' ? (annualFromJustification.get(p.employeeId) ?? 0) : 0),
+        );
         if (name === 'إجازة مرضية') {
           leaveValuesWithSick.push(Number(bd?.sickLeave?.total ?? 0));
           sickLeaveValueInserted = true;
