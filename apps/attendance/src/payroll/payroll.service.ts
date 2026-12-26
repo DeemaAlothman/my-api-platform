@@ -806,6 +806,24 @@ export class PayrollService {
       });
       justifications.forEach(j => justifiedIds.add(j.attendanceRecordId));
     }
+    // تنبيه الغياب يُنشأ بلا attendanceRecordId، فتبريره المعتمد لا يحمل رقم السجل ولا
+    // يطابقه البحث أعلاه — فكان كل غيابٍ مبرَّرٍ معتمَد يُخصَم كأنه غير مبرَّر. يُطابَق
+    // هنا بتاريخ التنبيه (نفس طريقة justifiedIncidents للتأخير والانصراف المبكر).
+    const justifiedAbsenceDates = new Set<string>();
+    {
+      const absenceJustifications: Array<{ date: Date }> = await this.prisma.$queryRawUnsafe(`
+        SELECT aa.date
+        FROM attendance.attendance_justifications aj
+        JOIN attendance.attendance_alerts aa ON aa.id = aj."alertId"
+        WHERE aj."employeeId" = $1
+          AND aj.status IN ('HR_APPROVED', 'MANAGER_APPROVED')
+          AND aa."alertType" IN ('ABSENT', 'ANOMALY_NO_STAMP')
+          AND aa.date >= $2 AND aa.date <= $3
+      `, employeeId, startDate, endDate);
+      for (const j of absenceJustifications) {
+        justifiedAbsenceDates.add(new Date(j.date).toISOString().split('T')[0]);
+      }
+    }
 
     // التبريرات لسجلات البصمة الوحيدة (دخول بدون خروج بعد يومين)
 
@@ -831,7 +849,7 @@ export class PayrollService {
     for (const r of records) {
       if (r.status === 'ABSENT') {
         absentDays++;
-        if (!justifiedIds.has(r.id)) absentUnjustified++;
+        if (!justifiedIds.has(r.id) && !justifiedAbsenceDates.has(r.date.toISOString().split('T')[0])) absentUnjustified++;
         continue;
       }
       if (['WEEKEND', 'HOLIDAY', 'ON_LEAVE', 'ON_MISSION', 'REMOTE_WORK'].includes(r.status)) continue;
@@ -930,7 +948,7 @@ export class PayrollService {
       if (workDaysArray.includes(current.getDay()) && !recordedDates.has(dateStr)) {
         if (!approvedLeaveDates.has(dateStr) && !holidayDates.has(dateStr)) {
           absentDays++;
-          absentUnjustified++;
+          if (!justifiedAbsenceDates.has(dateStr)) absentUnjustified++;
         }
       }
       current.setDate(current.getDate() + 1);
