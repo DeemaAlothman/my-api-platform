@@ -2211,12 +2211,13 @@ export class PayrollService {
       }
       if (!sickLeaveValueInserted) leaveValuesWithSick.push(Number(bd?.sickLeave?.total ?? 0));
 
-      // خلية إجازات بأجر: نطرح السنوية من المخزون لأنها تظهر في عمودها المنفصل
-      const annualDays = empLeaveTypes?.get('إجازة سنوية') ?? 0;
-      const paidDaysTotal = Math.max(0, Number((p as any).paidLeaveDays ?? 0) - annualDays);
-      const paidTypeLabels = [...(empLeaveTypes?.entries() ?? [])]
-        .filter(([name, days]) => paidLeaveTypeNamesSet.has(name) && !PAID_LEAVE_EXCLUDE.has(name) && days > 0)
-        .map(([name]) => name);
+      // خلية إجازات بأجر: مجموعُ أيام الأنواع المسمّاة نفسِها (وفاة/حج/…) من طلبات الإجازة.
+      // كانت `paidLeaveDays` المخزَّنة ناقصَ السنوية — والكشفُ أصلاً لا يُدخل السنوية فيها،
+      // فتُطرح مرّتين: موظفٌ بإجازة وفاة يومٍ وسنويةٍ يومين ظهر صفراً بلا ذكرٍ للوفاة.
+      const paidTypeEntries = [...(empLeaveTypes?.entries() ?? [])]
+        .filter(([name, days]) => paidLeaveTypeNamesSet.has(name) && !PAID_LEAVE_EXCLUDE.has(name) && days > 0);
+      const paidTypeLabels = paidTypeEntries.map(([name]) => name);
+      const paidDaysTotal = paidTypeEntries.reduce((sum, [, days]) => sum + Number(days), 0);
       const paidLeaveCell = paidDaysTotal > 0 && paidTypeLabels.length > 0
         ? `${paidDaysTotal} (${paidTypeLabels.join('/')})`
         : paidDaysTotal;

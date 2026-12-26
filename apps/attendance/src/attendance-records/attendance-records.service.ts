@@ -524,17 +524,22 @@ export class AttendanceRecordsService {
     // موظفة عندها إجازة نصف يوم بعد الظهر معتمدة، واعتُبر خروجها بعد الصبح "خروج مبكر" 256
     // دقيقة (بمقارنته بنهاية الدوام الكامل) بدل ~30 دقيقة فقط (بمقارنته بمنتصف الدوام).
     const halfDayLeaveByEmployeeDate = new Map<string, 'MORNING' | 'AFTERNOON'>();
+    // اسمُ نوع إجازة نصف اليوم لكل (موظف، يوم) — للعرض وحده: البصمةُ تجعل الحالةَ
+    // PARTIAL_LEAVE فيَعرضها السجلُّ «إجازة ساعية» وهي نصفُ يومٍ سنوية.
+    const halfDayTypeByEmployeeDate = new Map<string, string>();
     if (employeeIds.length > 0) {
-      const halfDayLeaveRows: Array<{ employeeId: string; date: Date; halfDayPeriod: 'MORNING' | 'AFTERNOON' }> =
+      const halfDayLeaveRows: Array<{ employeeId: string; date: Date; halfDayPeriod: 'MORNING' | 'AFTERNOON' | null; typeName: string | null }> =
         await this.prisma.$queryRawUnsafe(`
-          SELECT lr."employeeId", lr."startDate" as date, lr."halfDayPeriod"
+          SELECT lr."employeeId", lr."startDate" as date, lr."halfDayPeriod", lt."nameAr" AS "typeName"
           FROM leaves.leave_requests lr
+          LEFT JOIN leaves.leave_types lt ON lt.id = lr."leaveTypeId"
           WHERE lr."employeeId" = ANY($1::text[]) AND lr.status = 'APPROVED' AND lr."isHalfDay" = true
-            AND lr."halfDayPeriod" IS NOT NULL
         `, employeeIds);
       for (const leave of halfDayLeaveRows) {
         const dk = new Date(leave.date).toISOString().split('T')[0];
-        halfDayLeaveByEmployeeDate.set(`${leave.employeeId}|${dk}`, leave.halfDayPeriod);
+        // حسابُ الدقائق باقٍ على شرطه القديم تماماً (فترةٌ معلومة)
+        if (leave.halfDayPeriod) halfDayLeaveByEmployeeDate.set(`${leave.employeeId}|${dk}`, leave.halfDayPeriod);
+        halfDayTypeByEmployeeDate.set(`${leave.employeeId}|${dk}`, leave.typeName ?? 'إجازة');
       }
     }
 
@@ -726,11 +731,33 @@ export class AttendanceRecordsService {
         status: displayStatus,
         // اسم نوع الإجازة اليومية المعتمدة لهذا اليوم (إجازة سنوية/مرضية…) أو null
         leaveTypeAr: fullDayLeaveTypeAr ?? null,
+        // نوعُ إجازة اليوم للعرض: يوم كامل / نصف يوم / ساعية — الحالةُ نفسُها لا تتغيّر
+        ...this.describeDayLeave(
+          fullDayLeaveTypeAr ?? null,
+          halfDayTypeByEmployeeDate.get(`${record.employeeId}|${recordDateStr}`) ?? null,
+          halfDayLeaveByEmployeeDate.get(`${record.employeeId}|${recordDateStr}`) ?? null,
+          Number(record.hourlyLeaveMinutes ?? 0),
+        ),
         employee: employeeMap.get(record.employeeId) || null,
       };
     });
 
     return { items, page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) };
+  }
+
+  private describeDayLeave(
+    fullDayType: string | null,
+    halfDayType: string | null,
+    halfDayPeriod: 'MORNING' | 'AFTERNOON' | null,
+    hourlyLeaveMinutes: number,
+  ): { leaveKind: 'FULL_DAY' | 'HALF_DAY' | 'HOURLY' | null; leaveKindAr: string | null; halfDayLeavePeriod: 'MORNING' | 'AFTERNOON' | null } {
+    if (fullDayType) return { leaveKind: 'FULL_DAY', leaveKindAr: fullDayType, halfDayLeavePeriod: null };
+    if (halfDayType) {
+      const when = halfDayPeriod === 'MORNING' ? ' — صباحاً' : halfDayPeriod === 'AFTERNOON' ? ' — بعد الظهر' : '';
+      return { leaveKind: 'HALF_DAY', leaveKindAr: `نصف يوم (${halfDayType})${when}`, halfDayLeavePeriod: halfDayPeriod };
+    }
+    if (hourlyLeaveMinutes > 0) return { leaveKind: 'HOURLY', leaveKindAr: 'إجازة ساعية', halfDayLeavePeriod: null };
+    return { leaveKind: null, leaveKindAr: null, halfDayLeavePeriod: null };
   }
 
   async findOne(id: string) {
