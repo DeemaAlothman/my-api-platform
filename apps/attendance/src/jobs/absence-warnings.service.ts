@@ -62,7 +62,11 @@ export class AbsenceWarningsService implements OnModuleInit {
          -- تبريرٌ قائمٌ أو مقبول يُعفي؛ والمرفوضُ لا يُعفي
          AND NOT EXISTS (
            SELECT 1 FROM attendance.attendance_justifications j
-           WHERE j."attendanceRecordId" = ar.id
+           JOIN attendance.attendance_alerts aa ON aa.id = j."alertId"
+           WHERE (j."attendanceRecordId" = ar.id
+                  -- تنبيه الغياب يُنشأ بلا رقم سجل، فتبريره لا يحمله: يُطابَق بالتاريخ
+                  OR (j."attendanceRecordId" IS NULL AND j."employeeId" = ar."employeeId"
+                      AND aa.date = ar.date AND aa."alertType" IN ('ABSENT', 'ANOMALY_NO_STAMP')))
              AND j.status NOT IN ('HR_REJECTED', 'MANAGER_REJECTED', 'AUTO_REJECTED')
          )
          -- إجازةٌ معتمدةٌ تشمل اليوم تُعفي

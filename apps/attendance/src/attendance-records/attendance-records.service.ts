@@ -1050,8 +1050,10 @@ export class AttendanceRecordsService {
       FROM attendance.attendance_justifications aj
       JOIN attendance.attendance_alerts aa ON aa.id = aj."alertId"
       WHERE aj."attendanceRecordId" = $1
+         -- تنبيه الغياب/البصمة المفقودة يُنشأ بلا رقم سجل، فتبريره لا يحمله: يُطابَق بالتاريخ
+         OR (aj."attendanceRecordId" IS NULL AND aj."employeeId" = $2 AND aa.date = $3::date)
       ORDER BY aj."createdAt" ASC
-    `, recordId);
+    `, recordId, employeeId, dateStr);
 
     const WITH_DEDUCTION_STATUSES = new Set(['HR_APPROVED_WITH_DEDUCTION', 'HR_REJECTED', 'MANAGER_REJECTED', 'AUTO_REJECTED']);
     const justifications = justificationRows.map(j => ({
