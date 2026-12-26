@@ -69,6 +69,19 @@ export class LatenessCalculatorService {
     const startDate = new Date(year, month - 1, 1);
     const endDate = new Date(year, month, 0);
 
+    const empty: LatenessMonth = {
+      active: false, poolMinutes: 0, poolRemaining: 0, days: [],
+      totals: { correctedLateMinutes: 0, correctedEarlyLeaveMinutes: 0, lateOverLimitMinutes: 0, earlyOverLimitMinutes: 0, manualConsumedMinutes: 0, manualOverflowMinutes: 0 },
+    };
+
+    // الكشفُ يُصدر لغير الفاعل (مستقيل/موقوف) كشفاً صفرياً بلا أي حسم — فلا يُحسب له
+    // تأخيرٌ هنا أيضاً، وإلا قالت الشاشةُ خصماً لا يقع (روان حموي، كانون الأول 2026).
+    const empRows = (await this.prisma.$queryRawUnsafe(
+      `SELECT "employmentStatus"::text AS status FROM users.employees WHERE id::text = $1 LIMIT 1`,
+      employeeId,
+    )) as Array<{ status: string }>;
+    if (empRows[0] && empRows[0].status !== 'ACTIVE') return empty;
+
     const config = await (this.prisma as any).employeeAttendanceConfig.findUnique({ where: { employeeId } });
     const salaryLinked = config?.salaryLinked ?? true;
 
@@ -97,10 +110,6 @@ export class LatenessCalculatorService {
       || hasFixedAssignment || hasFlexibleAssignment
     );
 
-    const empty: LatenessMonth = {
-      active: false, poolMinutes: 0, poolRemaining: 0, days: [],
-      totals: { correctedLateMinutes: 0, correctedEarlyLeaveMinutes: 0, lateOverLimitMinutes: 0, earlyOverLimitMinutes: 0, manualConsumedMinutes: 0, manualOverflowMinutes: 0 },
-    };
     if (!unifiedPoolActive) return empty;
 
     const leavesWithType = await this.prisma.$queryRawUnsafe(`
