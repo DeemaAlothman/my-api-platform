@@ -166,6 +166,7 @@ export class AttendanceJustificationsService {
         employee: employeeMap.get(r.employeeId) || null,
         attendanceDetail: r.attendanceRecordId ? detailMap.get(r.attendanceRecordId) ?? null : null,
         deduction: this.describeDeduction(r.status, leaveDeductions.get(r.id)),
+        ...this.describeReviewPath(r),
       };
       // عددُ إنذاراته لا يُعرَض له: رقمٌ يراه عن نفسِه بلا سياقٍ ولا شرحٍ يُقلِق
       // ولا يُفيد، وقرارُ الإنذار ليس قرارَه. ويبقى لمن يُقرِّر.
@@ -201,6 +202,53 @@ export class AttendanceJustificationsService {
       });
     }
     return map;
+  }
+
+  /**
+   * مسارُ المراجعة جاهزاً للعرض. رفضُ المدير يُكتَب HR_REJECTED (managerReview)
+   * فلا تُعرَف الجهةُ من الحالة وحدها — كانت الشاشةُ تُظهر «موافقة» بجانب مديرٍ رفض.
+   * يُشتقّ هنا من managerReviewedAt/hrReviewedAt فيبقى مصدرٌ واحد للحقيقة.
+   */
+  private describeReviewPath(r: any) {
+    const status: string = r.status;
+    const mgrAt = r.managerReviewedAt ?? null;
+    const hrAt = r.hrReviewedAt ?? null;
+    const rejected = status === 'HR_REJECTED' || status === 'AUTO_REJECTED';
+    const rejectedBy: 'MANAGER' | 'HR' | 'SYSTEM' | null = !rejected
+      ? null
+      : status === 'AUTO_REJECTED' ? 'SYSTEM' : hrAt ? 'HR' : mgrAt ? 'MANAGER' : null;
+
+    let mgr: { status: string; statusAr: string };
+    if (mgrAt) {
+      mgr = rejectedBy === 'MANAGER'
+        ? { status: 'REJECTED', statusAr: 'مرفوض' }
+        : { status: 'APPROVED', statusAr: 'موافقة' };
+    } else if (status === 'PENDING_MANAGER') {
+      mgr = { status: 'PENDING', statusAr: 'بانتظار المدير' };
+    } else {
+      mgr = { status: 'SKIPPED', statusAr: '—' };
+    }
+
+    let hr: { status: string; statusAr: string };
+    if (hrAt) {
+      hr = status === 'HR_APPROVED' ? { status: 'APPROVED', statusAr: 'موافقة' }
+        : status === 'HR_APPROVED_WITH_DEDUCTION' ? { status: 'APPROVED_WITH_DEDUCTION', statusAr: 'موافقة مع خصم' }
+        : status === 'HR_REJECTED' ? { status: 'REJECTED', statusAr: 'مرفوض' }
+        : { status: 'DONE', statusAr: status };
+    } else if (status === 'PENDING_HR') {
+      hr = { status: 'PENDING', statusAr: 'بانتظار الموارد البشرية' };
+    } else {
+      // رفضه المدير، أو لم يصل بعد، أو أُقفل بغير الموارد البشرية — لا قرارَ لها يُعرَض
+      hr = { status: 'NOT_REACHED', statusAr: '—' };
+    }
+
+    return {
+      rejectedBy,
+      reviewPath: [
+        { step: 'MANAGER', stepAr: 'المدير المباشر', ...mgr, at: mgrAt, notes: r.managerNotesAr ?? r.managerNotes ?? null },
+        { step: 'HR', stepAr: 'الموارد البشرية', ...hr, at: hrAt, notes: r.hrNotesAr ?? r.hrNotes ?? null },
+      ],
+    };
   }
 
   /**
