@@ -301,7 +301,14 @@ export class PayrollService {
         FROM attendance.attendance_justifications aj
         JOIN attendance.attendance_alerts aa ON aa.id = aj."alertId"
         WHERE aj."employeeId" = $1
-          AND aj.status IN ('HR_APPROVED', 'MANAGER_APPROVED')
+          AND (
+            aj.status IN ('HR_APPROVED', 'MANAGER_APPROVED')
+            -- موافقةٌ مع خصمٍ من رصيد السنوية/المرضية: الرصيدُ بديلٌ عن الراتب (hrReview)
+            OR (aj.status = 'HR_APPROVED_WITH_DEDUCTION' AND EXISTS (
+                  SELECT 1 FROM public.audit_logs l
+                  WHERE l.resource = 'attendance_justification' AND l."resourceId" = aj.id
+                    AND l.action IN ('ANNUAL_LEAVE_DEDUCTED', 'SICK_LEAVE_DEDUCTED')))
+          )
           AND aa."alertType" IN ('LATE', 'EARLY_LEAVE')
           AND aa.date >= $2 AND aa.date <= $3
       `, employeeId, startDate, endDate);
@@ -429,10 +436,19 @@ export class PayrollService {
       .map(r => r.id);
     const singlePunchJustifiedIds = new Set<string>();
     if (singlePunchRecordIds.length > 0) {
-      const spJustifications = await this.prisma.attendanceJustification.findMany({
-        where: { attendanceRecordId: { in: singlePunchRecordIds }, status: { in: ['HR_APPROVED', 'MANAGER_APPROVED'] } },
-        select: { attendanceRecordId: true },
-      });
+      const spJustifications: Array<{ attendanceRecordId: string }> = await this.prisma.$queryRawUnsafe(`
+        SELECT aj."attendanceRecordId"
+        FROM attendance.attendance_justifications aj
+        WHERE aj."attendanceRecordId" = ANY($1::text[])
+          AND (
+            aj.status IN ('HR_APPROVED', 'MANAGER_APPROVED')
+            -- موافقةٌ مع خصمٍ من رصيد السنوية/المرضية: الرصيدُ بديلٌ عن الراتب (hrReview)
+            OR (aj.status = 'HR_APPROVED_WITH_DEDUCTION' AND EXISTS (
+                  SELECT 1 FROM public.audit_logs l
+                  WHERE l.resource = 'attendance_justification' AND l."resourceId" = aj.id
+                    AND l.action IN ('ANNUAL_LEAVE_DEDUCTED', 'SICK_LEAVE_DEDUCTED')))
+          )
+      `, singlePunchRecordIds);
       spJustifications.forEach(j => singlePunchJustifiedIds.add(j.attendanceRecordId));
     }
 
