@@ -816,7 +816,15 @@ export class PayrollService {
         FROM attendance.attendance_justifications aj
         JOIN attendance.attendance_alerts aa ON aa.id = aj."alertId"
         WHERE aj."employeeId" = $1
-          AND aj.status IN ('HR_APPROVED', 'MANAGER_APPROVED')
+          AND (
+            aj.status IN ('HR_APPROVED', 'MANAGER_APPROVED')
+            -- موافقةٌ مع خصمٍ من رصيد السنوية/المرضية: الرصيدُ بديلٌ عن الراتب
+            -- (hrReview)، فلا يُخصَم اليومُ مرّةً ثانيةً كغيابٍ غير مبرَّر.
+            OR (aj.status = 'HR_APPROVED_WITH_DEDUCTION' AND EXISTS (
+                  SELECT 1 FROM public.audit_logs l
+                  WHERE l.resource = 'attendance_justification' AND l."resourceId" = aj.id
+                    AND l.action IN ('ANNUAL_LEAVE_DEDUCTED', 'SICK_LEAVE_DEDUCTED')))
+          )
           AND aa."alertType" IN ('ABSENT', 'ANOMALY_NO_STAMP')
           AND aa.date >= $2 AND aa.date <= $3
       `, employeeId, startDate, endDate);
