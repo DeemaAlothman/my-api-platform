@@ -645,7 +645,11 @@ export class PayrollService {
           // أما المبرَّر فيومُ حضورٍ كامل، وتأخيرُ وصوله يُحسب كأي يوم آخر: السماحية
           // شهرية (الرصيد المشترك) لا يومية، فلا تُسقَط دقائقه هنا. ولا انصراف مبكر
           // عليه لأن وقت خروجه غير معلوم أصلاً.
-          if (singlePunchJustifiedIds.has(r.id)) {
+          // بصمةٌ وحيدةٌ بعد منتصف الدوام هي بصمةُ خروجٍ نُسي دخولُها (أو العكس)، وإن
+          // خُزِّنت في خانة الدخول — فلا يُقاس منها تأخير (فراس المحمود: بصمة 17:04
+          // مع تبريرٍ مقبولٍ بلا خصم حُسبت تأخيرَ 485 دقيقة).
+          const isExitPunch = clockIn.getTime() >= (schedStart.getTime() + schedEnd.getTime()) / 2;
+          if (singlePunchJustifiedIds.has(r.id) && !isExitPunch) {
             const spRawLate = Math.max(
               0,
               Math.round((clockIn.getTime() - schedStart.getTime()) / 60000)

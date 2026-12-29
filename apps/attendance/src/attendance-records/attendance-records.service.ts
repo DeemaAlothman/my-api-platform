@@ -608,7 +608,7 @@ export class AttendanceRecordsService {
         displayLateMinutes = 0;
         if (
           justifiedMissingClockOutRecordIds.has(record.id) &&
-          schedTimes.workStartTime && sched?.shiftType !== 'FLEXIBLE'
+          schedTimes.workStartTime && schedTimes.workEndTime && sched?.shiftType !== 'FLEXIBLE'
         ) {
           const OFFSET_HOURS = 3;
           const [spStartH, spStartM] = schedTimes.workStartTime.split(':').map(Number);
@@ -617,10 +617,16 @@ export class AttendanceRecordsService {
             spDate.getUTCFullYear(), spDate.getUTCMonth(), spDate.getUTCDate(),
             spStartH - OFFSET_HOURS, spStartM, 0, 0,
           );
-          displayLateMinutes = Math.max(
-            0,
-            Math.round((new Date(record.clockInTime).getTime() - spSchedStart) / 60000),
+          const [spEndH, spEndM] = schedTimes.workEndTime.split(':').map(Number);
+          const spSchedEnd = Date.UTC(
+            spDate.getUTCFullYear(), spDate.getUTCMonth(), spDate.getUTCDate(),
+            spEndH - OFFSET_HOURS, spEndM, 0, 0,
           );
+          const spPunch = new Date(record.clockInTime).getTime();
+          // بعد منتصف الدوام = بصمةُ خروج، لا تأخيرَ منها (كما في الكشف)
+          displayLateMinutes = spPunch >= (spSchedStart + spSchedEnd) / 2
+            ? 0
+            : Math.max(0, Math.round((spPunch - spSchedStart) / 60000));
         }
       }
 
@@ -1058,7 +1064,11 @@ export class AttendanceRecordsService {
 
       const clockIn = new Date((record as any).clockInTime);
       const clockOut = (record as any).clockOutTime ? new Date((record as any).clockOutTime) : null;
-      const rawLate = Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000) - morningLeaveCoverageMinutes);
+      // بصمةٌ وحيدةٌ بعد منتصف الدوام بصمةُ خروج — لا تأخيرَ منها (كما في الكشف)
+      const isExitPunch = !clockOut && clockIn.getTime() >= (schedStart.getTime() + schedEnd.getTime()) / 2;
+      const rawLate = isExitPunch
+        ? 0
+        : Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000) - morningLeaveCoverageMinutes);
       const excessAtEnd = clockOut ? Math.max(0, Math.round((clockOut.getTime() - schedEnd.getTime()) / 60000)) : 0;
       const rawEarlyLeave = clockOut ? Math.max(0, Math.round((schedEnd.getTime() - clockOut.getTime()) / 60000) - eveningLeaveCoverageMinutes) : 0;
 

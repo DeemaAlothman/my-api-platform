@@ -310,7 +310,9 @@ export class LatenessCalculatorService {
       const morningCov = morningCoverageByDate.get(dateKey) ?? 0;
 
       if (!clockOut) {
-        if (singlePunchJustifiedIds.has(r.id)) {
+        // بصمةٌ وحيدةٌ بعد منتصف الدوام بصمةُ خروج — لا تأخيرَ منها (كما في الكشف)
+        const isExitPunch = clockIn.getTime() >= (schedStart.getTime() + schedEnd.getTime()) / 2;
+        if (singlePunchJustifiedIds.has(r.id) && !isExitPunch) {
           const rawBefore = Math.round((clockIn.getTime() - schedStart.getTime()) / 60000);
           const spRawLate = Math.max(0, rawBefore - morningCov);
           const lateJustified = justifiedAutoLeaveDates.has(`${dateKey}|LATE`);
