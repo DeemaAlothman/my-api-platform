@@ -599,35 +599,10 @@ export class AttendanceRecordsService {
         sched?.shiftType !== 'FLEXIBLE' && !excludedStatusesForDisplay.has(record.status) &&
         !onFullDayLeave;
 
-      // لا انصراف مبكر على يوم لا يُعرف وقت خروجه. أما التأخير فيُعرض متى بُرِّر
-      // اليوم واعتُمد، لأنه يصير حضوراً كاملاً فيُحاسَب وصولُه كأي يوم — والسماحية
-      // شهرية (الرصيد المشترك) لا يومية، فلا تُسقِط دقائقه هنا. ويومٌ لم يُبرَّر
-      // محسوبٌ غياباً، فلا يُقاس منه شيء.
+      // يوم ببصمة واحدة لا يُعرَض فيه تأخيرٌ ولا انصرافٌ مبكر — مبرَّراً أو لا، كما في الكشف.
       if (singlePunchDay) {
         displayEarlyLeaveMinutes = 0;
         displayLateMinutes = 0;
-        if (
-          justifiedMissingClockOutRecordIds.has(record.id) &&
-          schedTimes.workStartTime && schedTimes.workEndTime && sched?.shiftType !== 'FLEXIBLE'
-        ) {
-          const OFFSET_HOURS = 3;
-          const [spStartH, spStartM] = schedTimes.workStartTime.split(':').map(Number);
-          const spDate = new Date(record.date);
-          const spSchedStart = Date.UTC(
-            spDate.getUTCFullYear(), spDate.getUTCMonth(), spDate.getUTCDate(),
-            spStartH - OFFSET_HOURS, spStartM, 0, 0,
-          );
-          const [spEndH, spEndM] = schedTimes.workEndTime.split(':').map(Number);
-          const spSchedEnd = Date.UTC(
-            spDate.getUTCFullYear(), spDate.getUTCMonth(), spDate.getUTCDate(),
-            spEndH - OFFSET_HOURS, spEndM, 0, 0,
-          );
-          const spPunch = new Date(record.clockInTime).getTime();
-          // بعد منتصف الدوام = بصمةُ خروج، لا تأخيرَ منها (كما في الكشف)
-          displayLateMinutes = spPunch >= (spSchedStart + spSchedEnd) / 2
-            ? 0
-            : Math.max(0, Math.round((spPunch - spSchedStart) / 60000));
-        }
       }
 
       // يوم بإجازة كاملة معتمدة: تُصفَّر الدقائق صراحةً لا تُترك على القيمة الخام المخزَّنة،
@@ -1064,11 +1039,10 @@ export class AttendanceRecordsService {
 
       const clockIn = new Date((record as any).clockInTime);
       const clockOut = (record as any).clockOutTime ? new Date((record as any).clockOutTime) : null;
-      // بصمةٌ وحيدةٌ بعد منتصف الدوام بصمةُ خروج — لا تأخيرَ منها (كما في الكشف)
-      const isExitPunch = !clockOut && clockIn.getTime() >= (schedStart.getTime() + schedEnd.getTime()) / 2;
-      const rawLate = isExitPunch
-        ? 0
-        : Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000) - morningLeaveCoverageMinutes);
+      // يوم ببصمة واحدة لا تأخيرَ فيه — كما في الكشف وقائمة السجلات
+      const rawLate = clockOut
+        ? Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000) - morningLeaveCoverageMinutes)
+        : 0;
       const excessAtEnd = clockOut ? Math.max(0, Math.round((clockOut.getTime() - schedEnd.getTime()) / 60000)) : 0;
       const rawEarlyLeave = clockOut ? Math.max(0, Math.round((schedEnd.getTime() - clockOut.getTime()) / 60000) - eveningLeaveCoverageMinutes) : 0;
 

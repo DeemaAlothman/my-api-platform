@@ -637,32 +637,10 @@ export class PayrollService {
         const clockOutRaw = (r as any).clockOutTime;
         const clockOut = clockOutRaw ? new Date(clockOutRaw) : null;
 
-        // يوم ببصمة واحدة: البصمة الوحيدة تُخزَّن في خانة الدخول مهما كان وقتها،
-        // فبصمةُ خروجٍ نُسي الدخول معها تُقرأ وصولاً متأخراً بمئات الدقائق.
-        if (!clockOut) {
-          // غيرُ المبرَّر محسوبٌ غياباً في الكتلة الرئيسية، فقياسُه هنا يعاقب عليه مرتين.
-          //
-          // أما المبرَّر فيومُ حضورٍ كامل، وتأخيرُ وصوله يُحسب كأي يوم آخر: السماحية
-          // شهرية (الرصيد المشترك) لا يومية، فلا تُسقَط دقائقه هنا. ولا انصراف مبكر
-          // عليه لأن وقت خروجه غير معلوم أصلاً.
-          // بصمةٌ وحيدةٌ بعد منتصف الدوام هي بصمةُ خروجٍ نُسي دخولُها (أو العكس)، وإن
-          // خُزِّنت في خانة الدخول — فلا يُقاس منها تأخير (فراس المحمود: بصمة 17:04
-          // مع تبريرٍ مقبولٍ بلا خصم حُسبت تأخيرَ 485 دقيقة).
-          const isExitPunch = clockIn.getTime() >= (schedStart.getTime() + schedEnd.getTime()) / 2;
-          if (singlePunchJustifiedIds.has(r.id) && !isExitPunch) {
-            const spRawLate = Math.max(
-              0,
-              Math.round((clockIn.getTime() - schedStart.getTime()) / 60000)
-                - (morningCoverageByDate.get(dateKey) ?? 0),
-            );
-            const spChargeableLate = justifiedAutoLeaveDates.has(`${dateKey}|LATE`) ? 0 : spRawLate;
-            if (spChargeableLate > 0) {
-              correctedTotalLateMinutes += spChargeableLate;
-              poolEvents.push({ date: recDate, type: 'LATE', minutes: spChargeableLate });
-            }
-          }
-          continue;
-        }
+        // يوم ببصمة واحدة لا يُقاس منه تأخيرٌ ولا انصرافٌ مبكر: غيرُ المبرَّر محسوبٌ غياباً
+        // في الكتلة الرئيسية، والمبرَّرُ يومُ حضورٍ كاملٍ بلا أيِّ دقائق — والبصمةُ الوحيدة
+        // تُخزَّن في خانة الدخول ولو كانت بصمةَ خروج (فراس المحمود: 17:04 حُسبت تأخير 485).
+        if (!clockOut) continue;
 
         const rawLateBeforeLeave = Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000));
         const excessAtEnd = clockOut ? Math.max(0, Math.round((clockOut.getTime() - schedEnd.getTime()) / 60000)) : 0;
@@ -900,7 +878,6 @@ export class PayrollService {
         presentDays++;
         totalWorkedMinutes += dailyWorkMinutes;
         netWorkedMinutes += dailyWorkMinutes;
-        if (r.lateMinutes > 0) { lateDays++; totalLateMinutes += r.lateMinutes; }
         continue;
       }
 

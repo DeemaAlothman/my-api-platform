@@ -161,30 +161,6 @@ export class LatenessCalculatorService {
       justifiedAutoLeaveDates.add(`${new Date(inc.date).toISOString().split('T')[0]}|${inc.alertType}`);
     }
 
-    const singlePunchRecordIds = records
-      .filter((r) => {
-        if (EXCLUDED_STATUSES.has(r.status)) return false;
-        if (!r.clockInTime || r.clockOutTime) return false;
-        return Math.floor((Date.now() - new Date(r.date).getTime()) / 86400000) >= 2;
-      })
-      .map((r) => r.id);
-    const singlePunchJustifiedIds = new Set<string>();
-    if (singlePunchRecordIds.length > 0) {
-      const sp: Array<{ attendanceRecordId: string }> = await this.prisma.$queryRawUnsafe(`
-        SELECT aj."attendanceRecordId"
-        FROM attendance.attendance_justifications aj
-        WHERE aj."attendanceRecordId" = ANY($1::text[])
-          AND (
-            aj.status IN ('HR_APPROVED', 'MANAGER_APPROVED')
-            OR (aj.status = 'HR_APPROVED_WITH_DEDUCTION' AND EXISTS (
-                  SELECT 1 FROM public.audit_logs l
-                  WHERE l.resource = 'attendance_justification' AND l."resourceId" = aj.id
-                    AND l.action IN ('ANNUAL_LEAVE_DEDUCTED', 'SICK_LEAVE_DEDUCTED')))
-          )
-      `, singlePunchRecordIds);
-      sp.forEach((j) => singlePunchJustifiedIds.add(j.attendanceRecordId));
-    }
-
     const fixedRef = scheduleAssignments.find((a) => a.shiftType !== 'FLEXIBLE' && a.workStartTime && a.workEndTime);
     const refStartTime = scheduleWorkStartTime ?? fixedRef?.workStartTime ?? '09:00';
     const refEndTime = scheduleWorkEndTime ?? fixedRef?.workEndTime ?? '17:00';
@@ -309,25 +285,8 @@ export class LatenessCalculatorService {
       const clockOut = r.clockOutTime ? new Date(r.clockOutTime) : null;
       const morningCov = morningCoverageByDate.get(dateKey) ?? 0;
 
-      if (!clockOut) {
-        // بصمةٌ وحيدةٌ بعد منتصف الدوام بصمةُ خروج — لا تأخيرَ منها (كما في الكشف)
-        const isExitPunch = clockIn.getTime() >= (schedStart.getTime() + schedEnd.getTime()) / 2;
-        if (singlePunchJustifiedIds.has(r.id) && !isExitPunch) {
-          const rawBefore = Math.round((clockIn.getTime() - schedStart.getTime()) / 60000);
-          const spRawLate = Math.max(0, rawBefore - morningCov);
-          const lateJustified = justifiedAutoLeaveDates.has(`${dateKey}|LATE`);
-          const spChargeableLate = lateJustified ? 0 : spRawLate;
-          const day = dayOf(r, dateKey);
-          day.lateMinutes = Math.max(0, rawBefore);
-          day.lateCoveredByLeave = Math.min(Math.max(0, rawBefore), morningCov);
-          day.lateJustified = lateJustified;
-          if (spChargeableLate > 0) {
-            correctedLate += spChargeableLate;
-            poolEvents.push({ date: recDate, type: 'LATE', minutes: spChargeableLate, day });
-          }
-        }
-        continue;
-      }
+      // يوم ببصمة واحدة لا تأخيرَ فيه — مبرَّراً كان (يومٌ كامل) أو لا (غياب). كما في الكشف.
+      if (!clockOut) continue;
 
       const rawLateBeforeLeave = Math.max(0, Math.round((clockIn.getTime() - schedStart.getTime()) / 60000));
       const excessAtEnd = Math.max(0, Math.round((clockOut.getTime() - schedEnd.getTime()) / 60000));
