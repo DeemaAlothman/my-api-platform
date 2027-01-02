@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateCashBoxDto, UpdateCashBoxDto } from './dto/cashbox.dto';
 
@@ -52,7 +53,7 @@ export class CashBoxesService {
   // قبضه فعلاً. ومن ذلك أن رفضَ الاستلام يُعيد المبلغَ إلى المرسِل من تلقائه
   // بمجرَّد تغيُّر الحالة، بلا حركةٍ معاكسةٍ تُسجَّل.
   //
-  // والصرفُ المنتظِرُ موافقةَ المدير لا يُخصَم، فهو طلبٌ لم يُبَتَّ فيه بعد.
+  // الصرف المعلّق لا يُخصم قبل المحاسب. انتظار توقيع المستلمين بعد المحاسب يعني أن المبلغ خرج فعلاً.
   private static readonly BALANCE_SUM = `COALESCE(SUM(CASE
          -- داخلٌ إلى هذا الصندوق: لا يُحسَب إلا منفَّذاً
          WHEN "cashBoxId" = $1 AND "transactionType" = 'RECEIPT'      AND status = 'COMPLETED' THEN amount
@@ -60,7 +61,8 @@ export class CashBoxesService {
          WHEN "cashBoxId" = $1 AND "transactionType" = 'REFILL'       AND status = 'COMPLETED' THEN amount
          WHEN "relatedCashBoxId" = $1 AND "transactionType" = 'HANDOVER' AND status = 'COMPLETED' THEN amount
          -- خارجٌ من هذا الصندوق: يُحسَب منفَّذاً، ومنتظِراً تأكيدَ مستلِمِه
-         WHEN "cashBoxId" = $1 AND "transactionType" = 'DISBURSEMENT' AND status = 'COMPLETED' THEN -amount
+         WHEN "cashBoxId" = $1 AND "transactionType" = 'DISBURSEMENT'
+              AND (status = 'COMPLETED' OR (status = 'PENDING_RECEIPT' AND "recipientWorkflow")) THEN -amount
          WHEN "cashBoxId" = $1 AND "transactionType" = 'HANDOVER'
               AND status IN ('COMPLETED', 'PENDING_RECEIPT') THEN -amount
          WHEN "relatedCashBoxId" = $1 AND "transactionType" = 'REFILL'
@@ -186,13 +188,17 @@ export class CashBoxesService {
   }
 
   async getBalance(cashBoxId: string, currencyId: string): Promise<number> {
-    const rows = await this.prisma.$queryRawUnsafe<Array<{ balance: string }>>(
+    return Number(await this.getExactBalance(cashBoxId, currencyId));
+  }
+
+  async getExactBalance(cashBoxId: string, currencyId: string, db: Prisma.TransactionClient = this.prisma): Promise<Prisma.Decimal> {
+    const rows = await db.$queryRawUnsafe<Array<{ balance: Prisma.Decimal }>>(
       `SELECT ${CashBoxesService.BALANCE_SUM} as balance
        FROM cashbox.cash_transactions
        WHERE "currencyId" = $2 AND ("cashBoxId" = $1 OR "relatedCashBoxId" = $1)`,
       cashBoxId, currencyId,
     );
-    return Number(rows[0]?.balance ?? 0);
+    return new Prisma.Decimal(rows[0]?.balance ?? 0);
   }
 
   // مبالغُ معلَّقة لهذا الصندوق بكل عملة: ما ينتظر تأكيدَ هذا الصندوق فيَدخله،

@@ -1,7 +1,7 @@
 import { Controller, Get, Post, Patch, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { TransactionsService } from './transactions.service';
 import { CashBoxesService } from '../cashboxes/cashboxes.service';
-import { DisbursementDto, ReceiptDto, HandoverDto, RefillDto, DepositDto, RejectDto, ListTransactionsQueryDto, MaintenanceDisbursementDto } from './dto/transaction.dto';
+import { DisbursementDto, ReceiptDto, HandoverDto, RefillDto, DepositDto, RejectDto, ListTransactionsQueryDto, MaintenanceDisbursementDto, ApproveWithChangesDto, ReviseDisbursementDto } from './dto/transaction.dto';
 import { JwtAuthGuard } from '@shared/auth';
 import { PermissionsGuard } from '@shared';
 import { Permission } from '@shared';
@@ -84,6 +84,22 @@ export class TransactionsController {
   @Get(':id')
   findOne(@Param('id') id: string, @User() user: any) {
     return this.service.findOneForViewer(id, user);
+  }
+
+  @Patch(':id/ceo-seen')
+  @Permission(PERMISSIONS.CASHBOX.CEO_APPROVE)
+  ceoSeen(@Param('id') id: string, @User() user: any) {
+    return this.service.markCeoSeen(id, user);
+  }
+
+  @Patch(':id/approve-with-changes')
+  approveWithChanges(@Param('id') id: string, @Body() dto: ApproveWithChangesDto, @User() user: any) {
+    return this.service.approveWithChanges(id, dto.notes, user.userId);
+  }
+
+  @Patch(':id/revise')
+  revise(@Param('id') id: string, @Body() dto: ReviseDisbursementDto, @User() user: any) {
+    return this.service.reviseDisbursement(id, dto, user.userId);
   }
 
   @Patch(':id/approve')

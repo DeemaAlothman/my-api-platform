@@ -1,15 +1,17 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumber, Min, IsBoolean, IsIn, Matches } from 'class-validator';
+import { ArrayNotEmpty, ArrayUnique, IsArray, IsString, IsNotEmpty, IsOptional, IsNumber, Min, IsBoolean, IsIn, Matches } from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 
 export const CASH_TRANSACTION_STATUSES = [
   'COMPLETED', 'PENDING_CEO_APPROVAL', 'PENDING_RECEIPT', 'REJECTED', 'CANCELLED',
 ] as const;
 
-// وجهةُ الصرف واحدةٌ من ثلاث، بالضبط واحدة: موظفٌ أو عميلٌ أو مصروفٌ عام.
-// والفحصُ في الخدمة لا هنا، ليَذكر أيَّ الثلاثِ أُرسِلت حين يُرَدّ الطلب.
+// الحقل الفردي يبقى للطلبات القديمة. تفحص الخدمة وجهة الصرف المرسلة.
 export class DisbursementDto {
   @IsString() @IsNotEmpty() cashBoxId: string;
   @IsOptional() @IsString() @IsNotEmpty() targetEmployeeId?: string;
+  @IsOptional() @IsArray() @ArrayNotEmpty() @ArrayUnique()
+  @IsString({ each: true }) @IsNotEmpty({ each: true })
+  targetEmployeeIds?: string[];
   @IsOptional() @IsString() @IsNotEmpty() customerId?: string;
 
   @IsOptional()
@@ -19,7 +21,6 @@ export class DisbursementDto {
 
   @Type(() => Number) @IsNumber() @Min(0.01) amount: number;
   @IsString() @IsNotEmpty() currencyId: string;
-  // إلزاميٌّ دائماً، وأشدُّ لزوماً في المصروف العام: لا موظفَ ولا عميلَ يدلّ عليه
   @IsString() @IsNotEmpty() reason: string;
 
   // غيابُه تنفيذٌ فوري كما كان قبل هذا الحقل، فلا يتبدَّل سلوكُ ما لا يُرسِله.
@@ -30,6 +31,21 @@ export class DisbursementDto {
   requiresCeoApproval?: boolean;
 
   @IsOptional() @IsString() attachmentUrl?: string;
+}
+
+export class ApproveWithChangesDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString() @IsNotEmpty() notes: string;
+}
+
+export class ReviseDisbursementDto {
+  @Type(() => Number) @IsNumber({ maxDecimalPlaces: 4 }) @Min(0.01) amount: number;
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString() @IsNotEmpty() reason: string;
+  @IsOptional() @IsString() @IsNotEmpty() targetEmployeeId?: string;
+  @IsOptional() @IsArray() @ArrayNotEmpty() @ArrayUnique()
+  @IsString({ each: true }) @IsNotEmpty({ each: true })
+  targetEmployeeIds?: string[];
 }
 
 // صرفُ مبلغ طلب صيانة: المبلغُ والعملةُ من الطلب نفسِه لا من المُرسِل. والصندوقُ

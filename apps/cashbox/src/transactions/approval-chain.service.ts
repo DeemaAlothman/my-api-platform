@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
-export type ApproverRole = 'FINANCE_OFFICER' | 'CEO' | 'REQUESTER' | 'ACCOUNTANT';
+export type ApproverRole = 'FINANCE_OFFICER' | 'CEO' | 'REQUESTER' | 'ACCOUNTANT' | 'RECIPIENT' | 'REVISION';
 export type ApprovalKind = 'DISBURSEMENT' | 'CANCELLATION';
 
 export const CEO_APPROVE_PERMISSION = 'cashbox.ceo-approve';
@@ -27,6 +27,8 @@ const ROLE_LABEL_AR: Record<ApproverRole, string> = {
   CEO: 'المدير التنفيذي',
   REQUESTER: 'طالب أمر الصرف',
   ACCOUNTANT: 'المحاسب',
+  RECIPIENT: 'الموظف المستلم',
+  REVISION: 'منشئ أمر الصرف',
 };
 
 /**
@@ -81,6 +83,49 @@ export class ApprovalChainService {
     return rows.map((r) => r.id);
   }
 
+  /** حاملو دور CEO الفعلي والمؤهلون لفتح إشعار الاطلاع. */
+  async ceoUserIds(): Promise<string[]> {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT DISTINCT u.id
+       FROM users.users u
+       JOIN users.user_roles ur ON ur."userId" = u.id
+       JOIN users.roles r ON r.id = ur."roleId" AND r."deletedAt" IS NULL
+       WHERE r.name = 'CEO' AND u."deletedAt" IS NULL AND u.status::text = 'ACTIVE'
+         AND EXISTS (
+           SELECT 1
+           FROM users.user_roles allowed
+           JOIN users.roles ar ON ar.id = allowed."roleId" AND ar."deletedAt" IS NULL
+           JOIN users.role_permissions rp ON rp."roleId" = ar.id
+           JOIN users.permissions p ON p.id = rp."permissionId"
+           WHERE allowed."userId" = u.id AND p.name = $1
+         )`,
+      CEO_APPROVE_PERMISSION,
+    );
+    return rows.map((r) => r.id);
+  }
+
+  async resolveRecipientEmployees(employeeIds: string[]): Promise<Array<{
+    employeeId: string; userId: string | null; isCeo: boolean;
+  }>> {
+    if (!employeeIds.length) return [];
+    return this.prisma.$queryRawUnsafe<Array<{
+      employeeId: string; userId: string | null; isCeo: boolean;
+    }>>(
+      `SELECT e.id AS "employeeId", u.id AS "userId", EXISTS (
+         SELECT 1
+         FROM users.user_roles ur
+         JOIN users.roles r ON r.id = ur."roleId" AND r."deletedAt" IS NULL
+         WHERE ur."userId" = u.id AND r.name = 'CEO'
+       ) AS "isCeo"
+       FROM users.employees e
+       LEFT JOIN users.users u ON u.id = e."userId" AND u."deletedAt" IS NULL
+         AND u.status::text = 'ACTIVE'
+         AND e."employmentStatus"::text NOT IN ('TERMINATED', 'INACTIVE', 'SUSPENDED')
+       WHERE e.id = ANY($1::text[]) AND e."deletedAt" IS NULL`,
+      employeeIds,
+    );
+  }
+
   /**
    * أصحابُ مسمَّى وظيفيٍّ بعينه، بمعرِّفِ المستخدم لا الموظف: الإشعارُ يُرسَل
    * للمستخدم، ومن لا حسابَ له لا يُشعَر ولا يُوقِّع.
@@ -121,16 +166,21 @@ export class ApprovalChainService {
    * من يحقُّ له البتُّ في خطوةٍ بهذا الدور. والطالبُ واحدٌ بعينه، والباقون
    * جماعةٌ: أيُّ واحدٍ منهم يُوقِّع عن منصبه، ولا يُنتظَر شخصٌ محدَّدٌ منهم.
    */
-  async eligibleUserIds(role: ApproverRole, requesterUserId: string): Promise<string[]> {
-    if (role === 'REQUESTER') return requesterUserId ? [requesterUserId] : [];
+  async eligibleUserIds(
+    role: ApproverRole, requesterUserId: string, assigneeUserId?: string | null,
+  ): Promise<string[]> {
+    if (role === 'REQUESTER' || role === 'REVISION') return requesterUserId ? [requesterUserId] : [];
+    if (role === 'RECIPIENT') return assigneeUserId ? [assigneeUserId] : [];
     if (role === 'CEO') return this.usersWithPermission(CEO_APPROVE_PERMISSION);
     const code = JOB_CODE_BY_ROLE[role];
     return code ? this.usersWithJobTitleCode(code) : [];
   }
 
-  async isEligible(role: ApproverRole, userId: string, requesterUserId: string): Promise<boolean> {
+  async isEligible(
+    role: ApproverRole, userId: string, requesterUserId: string, assigneeUserId?: string | null,
+  ): Promise<boolean> {
     if (!userId) return false;
-    const ids = await this.eligibleUserIds(role, requesterUserId);
+    const ids = await this.eligibleUserIds(role, requesterUserId, assigneeUserId);
     return ids.includes(userId);
   }
 
@@ -153,7 +203,8 @@ export class ApprovalChainService {
    * ليُعرَف لماذا لم يُشعَر أحدٌ بخطوةٍ إن خلا منصبُها.
    */
   describeRoleSource(role: ApproverRole): string {
-    if (role === 'REQUESTER') return 'طالب الأمر';
+    if (role === 'REQUESTER' || role === 'REVISION') return 'طالب الأمر';
+    if (role === 'RECIPIENT') return 'الموظف المحدد في خطوة الاستلام';
     if (role === 'CEO') return `صلاحية ${CEO_APPROVE_PERMISSION}`;
     return `المسمى الوظيفي ${JOB_CODE_BY_ROLE[role]}`;
   }

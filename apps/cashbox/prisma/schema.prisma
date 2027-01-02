@@ -91,8 +91,8 @@ model ReferenceCounter {
   @@schema("cashbox")
 }
 
-// حركة غير قابلة للتعديل — لا updatedAt عمداً، نفس مبدأ StockMovement بالمستودع.
-// وحالتُها ليست تعديلاً للحركة بل انتقالٌ في مسار قرارها، يُسجَّل معه مَن قرَّر ومتى.
+// انتقالات القرار تُسجَّل مع التواقيع. تعديل قيم الصرف قبل التنفيذ يحفظ نسخةً
+// من القيم السابقة في سجل التعديلات، ولا يغيّر تاريخ إنشاء الحركة.
 model CashTransaction {
   id              String               @id @default(uuid())
 
@@ -119,12 +119,12 @@ model CashTransaction {
   // الحفظ: كثيرٌ من الحركات لا ورقةَ لها.
   attachmentUrl String? @db.Text
 
-  // مصروفٌ عامٌّ: صرفٌ لا موظفَ له ولا عميل. ثالثُ وجهاتِ الصرف، وواحدةٌ منها
-  // بالضبط تُملأ في كل أمر صرف.
+  // محفوظٌ لقراءة أوامر المصروف العام القديمة.
   isGeneralExpense Boolean @default(false)
 
   // أمر الصرف: لمين. أمر القبض: من مريض أو زبون — بالضبط واحد منهم
-  targetEmployeeId String? // مرجع خارجي لخدمة users — بلا FK
+  targetEmployeeId  String?  // المستلم الواحد — مرجع خارجي لخدمة users
+  targetEmployeeIds String[] @default([]) // عند تعدّد المستلمين
   patientId        String? // مرجع خارجي لخدمة patients — بلا FK
   customerId       String? // مرجع خارجي لخدمة referrals (عملاء المبيعات) — بلا FK
 
@@ -142,12 +142,16 @@ model CashTransaction {
   decidedAt       DateTime?
   rejectReason    String?               @db.Text
 
+  // الاطلاع منفصلٌ عن قرار الصرف وأثره على الرصيد.
+  needsCeoReview  Boolean   @default(false)
+  ceoSeenAt       DateTime?
+  ceoSeenByUserId String?
+
   // ── مسارُ الموافقة على أمر الصرف ──────────────────────────────────────────
   //
-  // أمرُ الصرف الذي يحتاج موافقةً لا يَبُتُّ فيه واحدٌ بل أربعةٌ على التوالي:
-  // المسؤولُ المالي، ثم المديرُ التنفيذي، ثم طالبُ الأمر نفسُه، ثم المحاسب.
-  // وكلُّ خطوةٍ سطرٌ في `cash_approval_steps` يَحمل من قرَّرها ومتى وبأيِّ سبب،
-  // فلا يُمحى توقيعُ أحدٍ بتوقيع من بعده.
+  // كلُّ خطوةٍ سطرٌ في `cash_approval_steps` يَحمل من قرَّرها ومتى وبأيِّ سبب.
+  // تفعيل إثبات الاستلام خاصّ بأوامر الصرف الجديدة. يظل المسار السابق صالحاً
+  // للأوامر المفتوحة قبل التحديث.
   //
   // `approvalKind` هو المسارُ المفتوحُ الآن: موافقةٌ على الأمر، أو على إلغائه،
   // أو `null` فلا مسارَ مفتوح. و`currentStepOrder` خطوتُه الواقفةُ عليها.
@@ -161,6 +165,9 @@ model CashTransaction {
   approvalAttempt  Int?
   currentStepOrder Int?
   approvalSteps    CashApprovalStep[]
+  recipientWorkflow Boolean @default(false)
+  revisionNote      String? @db.Text
+  revisions         CashDisbursementRevision[]
 
   // إلغاءُ أمرٍ نُفِّذ وخرج مالُه ليس سحباً لطلبٍ معلَّق، فيَمشي على المسار نفسِه
   // بسببٍ مكتوب. والحالةُ تبقى `COMPLETED` حتى يُقَرَّ الإلغاءُ آخرَ المسار:
@@ -188,14 +195,15 @@ model CashTransaction {
 
 // ── مسارُ الموافقة ────────────────────────────────────────────────────────
 //
-// الأدوارُ أربعةٌ بترتيبها، لا بأسماءِ أشخاصٍ ولا بمعرِّفاتهم: من يَشغل المنصبَ
-// يُوقِّع، فإن تغيَّر شاغلُه مشى المسارُ بلا تعديلِ كود. والمسؤولُ المالي والمحاسبُ
-// يُعرَفان بمسمَّاهما الوظيفي، والمديرُ التنفيذي بصلاحيته، والطالبُ بنفسه.
+// المسؤولُ المالي والمحاسبُ يُعرَفان بمسمَّاهما الوظيفي، والمديرُ التنفيذي
+// بصلاحيته، والمنشئُ والمستلمُ من علاقتيهما بالحركة.
 enum CashApproverRole {
   FINANCE_OFFICER // المسؤول المالي
   CEO             // المدير التنفيذي
   REQUESTER       // طالبُ أمر الصرف
   ACCOUNTANT      // المحاسب
+  RECIPIENT       // الموظف المستلم
+  REVISION        // تعديلُ الأمر من منشئه
 
   @@schema("cashbox")
 }
@@ -208,8 +216,7 @@ enum CashApprovalStatus {
   @@schema("cashbox")
 }
 
-// مسارانِ لا واحد: الموافقةُ على الأمر، والموافقةُ على إلغائه بعد تنفيذه.
-// وهما بخطواتٍ متماثلةٍ وقراراتٍ منفصلة، فسطرُ الأمر يَحمل الاثنين بلا خلط.
+// الموافقةُ على الأمر والموافقةُ على إلغائه بعد التنفيذ مساران مستقلّان.
 enum CashApprovalKind {
   DISBURSEMENT // الموافقة على أمر الصرف
   CANCELLATION // الموافقة على إلغاء أمرٍ نُفِّذ
@@ -217,8 +224,7 @@ enum CashApprovalKind {
   @@schema("cashbox")
 }
 
-// خطوةٌ واحدةٌ من مسارِ قرار. تُنشَأ الأربعُ دفعةً عند فتح المسار لا واحدةً
-// واحدةً: فيَرى طالبُ الأمر الطريقَ كلَّه أمامه ومَن بقي عليه، لا خطوتَه وحدَها.
+// خطوةٌ واحدةٌ من مسارِ قرار.
 model CashApprovalStep {
   id            String             @id @default(uuid())
   transactionId String
@@ -230,6 +236,7 @@ model CashApprovalStep {
   stepOrder     Int
   approverRole  CashApproverRole
   status        CashApprovalStatus @default(PENDING)
+  assigneeUserId String? // المستخدم المحدَّد لخطوة استلام أو تعديل
 
   reviewedBy String? // معرِّفُ مستخدمٍ — مرجعٌ خارجيٌّ لخدمة users، بلا FK
   reviewedAt DateTime?
@@ -240,6 +247,26 @@ model CashApprovalStep {
   @@unique([transactionId, kind, attempt, stepOrder])
   @@index([transactionId])
   @@map("cash_approval_steps")
+  @@schema("cashbox")
+}
+
+model CashDisbursementRevision {
+  id                   String          @id @default(uuid())
+  transactionId        String
+  transaction          CashTransaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  oldAmount            Decimal         @db.Decimal(18, 4)
+  newAmount            Decimal         @db.Decimal(18, 4)
+  oldReason            String?         @db.Text
+  newReason            String          @db.Text
+  oldTargetEmployeeIds String[]        @default([])
+  newTargetEmployeeIds String[]        @default([])
+  oldCustomerId        String?
+  newCustomerId        String?
+  revisedByUserId      String
+  createdAt            DateTime        @default(now())
+
+  @@index([transactionId, createdAt])
+  @@map("cash_disbursement_revisions")
   @@schema("cashbox")
 }
 
